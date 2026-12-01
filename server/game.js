@@ -1,6 +1,7 @@
 import { compareHands, handLabel, shuffleDeck, validateCards } from './ranking.js';
 
-const INITIAL_CHIPS = 1000;
+const INITIAL_CHIPS = 0;
+const MAX_POINTS = Number.MAX_SAFE_INTEGER;
 const RAISE_SUGGESTIONS = [20, 50, 100, 200, 500];
 const COMPARISON_LIMIT = 20;
 
@@ -128,9 +129,27 @@ export class GameRoom {
     return base * (player.looked ? 2 : 1);
   }
 
+  /** A precision boundary, never a wallet/credit limit: negative scores are legal. */
+  paymentLimit(player) {
+    if (!Number.isSafeInteger(player.chips) || !Number.isSafeInteger(player.bet) || player.bet < 0 || !Number.isSafeInteger(this.pot) || this.pot < 0) return 0;
+    let limit = Math.min(
+      player.chips < 0 ? MAX_POINTS + player.chips : MAX_POINTS,
+      MAX_POINTS - player.bet,
+      MAX_POINTS - this.pot,
+    );
+    for (const candidate of this.activePlayers()) {
+      const possiblePayoutBalance = candidate.chips + this.pot;
+      if (!Number.isSafeInteger(candidate.chips) || !Number.isSafeInteger(possiblePayoutBalance)) return 0;
+      // The payer's deduction and contribution cancel if they later win the pot.
+      if (candidate.id !== player.id && possiblePayoutBalance > 0) {
+        limit = Math.min(limit, MAX_POINTS - possiblePayoutBalance);
+      }
+    }
+    return Math.max(0, limit);
+  }
+
   pay(player, amount) {
-    insist(Number.isSafeInteger(amount) && amount > 0 && player.chips >= amount, '筹码不足，请弃牌；本房间不支持部分下注');
-    insist(Number.isSafeInteger(player.bet + amount) && Number.isSafeInteger(this.pot + amount), '筹码数值超出安全范围');
+    insist(Number.isSafeInteger(amount) && amount > 0 && amount <= this.paymentLimit(player), '积分数值超出安全范围，无法精确计算此操作');
     player.chips -= amount;
     player.bet += amount;
     this.pot += amount;
@@ -143,7 +162,11 @@ export class GameRoom {
     const participants = this.players.filter(p => p.connected);
     insist(participants.length >= 2, '至少需要 2 位在线玩家');
     insist(participants.every(p => p.ready), '请等待所有在线玩家准备');
-    insist(participants.every(p => p.chips >= this.ante), '有玩家筹码不足，请补充筹码');
+    const antePot = this.ante * participants.length;
+    insist(Number.isSafeInteger(antePot) && participants.every(player =>
+      Number.isSafeInteger(player.chips) && Number.isSafeInteger(player.chips - this.ante)
+      && Number.isSafeInteger(player.chips - this.ante + antePot)
+    ), '底注结算将超出积分安全范围');
     // Validate before any mutation: a faulty deck provider must not debit players.
     const deck = this.deckFactory();
     insist(Array.isArray(deck) && deck.length >= participants.length * 3, '牌组不足');
@@ -160,7 +183,7 @@ export class GameRoom {
       player.inHand = false;
       player.ready = false;
     }
-    this.pot = 0;
+    this.pot = antePot;
     this.baseBet = this.ante;
     this.result = null;
     this.comparisons = [];
@@ -174,7 +197,9 @@ export class GameRoom {
     participants.forEach((player, index) => {
       player.cards = eligibleDeck.slice(index * 3, index * 3 + 3).map(card => ({ ...card }));
       player.inHand = true;
-      this.pay(player, this.ante);
+      // Every ante and possible payout was validated before resetting the hand.
+      player.chips -= this.ante;
+      player.bet = this.ante;
     });
     this.lastDeal = new Set(participants.flatMap(player => player.cards.map(card => `${card.rank}${card.suit}`)));
     this.dealtHands = participants.map(player => ({
@@ -198,19 +223,10 @@ export class GameRoom {
     if (action.type === 'ready') {
       insist(this.status !== 'betting', '本局进行中，无法更改准备状态');
       insist(action.ready === undefined || typeof action.ready === 'boolean', '准备状态无效');
-      insist(player.chips >= this.ante, '筹码不足，请先补充筹码');
       player.ready = action.ready ?? !player.ready;
       return;
     }
     if (action.type === 'start') return this.start(id, now);
-    if (action.type === 'refill') {
-      insist(this.status !== 'betting', '请在本局结束后补充筹码');
-      insist(player.chips < INITIAL_CHIPS, '筹码充足，无需补充');
-      player.chips = INITIAL_CHIPS;
-      player.ready = false;
-      this.log(`${player.name} 已补充娱乐筹码至 ${INITIAL_CHIPS}`, 'refill');
-      return;
-    }
     insist(['look', 'call', 'raise', 'fold', 'compare'].includes(action.type), '未知操作');
     insist(this.status === 'betting' && player.inHand && !player.folded, '你已不在本局中');
     if (action.type === 'look') {
@@ -300,9 +316,10 @@ export class GameRoom {
     const payouts = Object.create(null);
     winners.forEach((player, index) => {
       const amount = share + (index < remainder ? 1 : 0);
-      player.chips += amount;
+      insist(Number.isSafeInteger(amount) && Number.isSafeInteger(player.chips + amount), '结算将超出积分安全范围');
       payouts[player.id] = amount;
     });
+    for (const player of winners) player.chips += payouts[player.id];
     this.pot = 0;
     this.status = 'showdown';
     this.turnId = null;
@@ -340,7 +357,10 @@ export class GameRoom {
     const own = this.player(id);
     const visible = own.cards && (own.looked || this.status === 'showdown');
     const revealVisible = this.reveal && this.revealAudience.has(id) && this.now() < this.revealEndsAt;
-    const maxRaise = Math.floor(own.chips / (own.looked ? 2 : 1));
+    const paymentLimit = this.paymentLimit(own);
+    const maxRaise = Math.floor(paymentLimit / (own.looked ? 2 : 1));
+    const call = this.cost(own);
+    const compare = 2 * call;
     return {
       id: this.id,
       hostId: this.hostId,
@@ -375,8 +395,10 @@ export class GameRoom {
         })),
       },
       costs: {
-        call: this.cost(own),
-        compare: 2 * this.cost(own),
+        call,
+        compare,
+        canCall: Number.isSafeInteger(call) && call <= paymentLimit,
+        canCompare: Number.isSafeInteger(compare) && compare <= paymentLimit,
         minRaise: this.baseBet + 1,
         maxRaise,
         raises: RAISE_SUGGESTIONS.filter(amount => amount > this.baseBet && amount <= maxRaise).map(amount => ({ amount, cost: this.cost(own, amount) })),

@@ -35,7 +35,7 @@
           <div class="panel-heading"><span class="eyebrow">YOUR NEXT HAND</span><h2>入座，开始好时光</h2><p>取个昵称，让朋友认出你。</p></div>
           <label class="field-label" for="nickname">你的昵称</label>
           <input id="nickname" autocomplete="nickname" maxlength="12" placeholder="例如：今晚有好牌" required />
-          <form id="create-form"><button type="submit" class="button button-gold button-wide" data-command>创建好友房 <span aria-hidden="true">＋</span></button><p class="field-hint">每人 1,000 初始积分 · 底注 10</p></form>
+          <form id="create-form"><button type="submit" class="button button-gold button-wide" data-command>创建好友房 <span aria-hidden="true">＋</span></button><p class="field-hint">初始 0 积分 · 允许负分 · 底注 10</p></form>
           <div class="divider"><span>已有朋友开房？</span></div>
           <form id="join-form"><label class="field-label" for="room-code">房间号</label><div class="join-row"><input id="room-code" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" placeholder="输入 6 位房间号" required /><button type="submit" class="button button-outline" data-command>加入房间</button></div></form>
           <p id="invite-hint" class="invite-hint" hidden>朋友已为你留座，填写昵称即可加入。</p>
@@ -64,14 +64,31 @@
               <form id="chat-form" class="chat-compose"><label for="chat-input">说点什么</label><textarea id="chat-input" rows="2" placeholder="和同桌朋友聊两句…" aria-describedby="chat-counter chat-feedback"></textarea><div class="chat-compose-footer"><span id="chat-counter">0 / 200</span><button id="chat-send" type="submit" class="button button-gold">发送</button></div></form>
               <p id="chat-feedback" class="chat-feedback" role="status">每条最多 200 字，每秒可发送一条。</p>
             </section>
-            <section class="info-panel"><div class="section-heading"><h2>牌局动态</h2><span>实时</span></div><ol id="activity-log" class="activity-log" aria-label="最近牌局动态"></ol></section><section class="table-rules"><h2>本桌约定</h2><dl><div><dt>底注</dt><dd>10 积分</dd></div><div><dt>看牌后</dt><dd>跟注翻倍</dd></div><div><dt>比牌同大</dt><dd>发起方输</dd></div><div><dt>A23</dt><dd>不计顺子</dd></div></dl><p>每次出手 30 秒，超时自动弃牌。加注可输入余额承担得起的整数；本桌不设全押和边池。</p></section>
+            <section class="info-panel"><div class="section-heading"><h2>牌局动态</h2><span>实时</span></div><ol id="activity-log" class="activity-log" aria-label="最近牌局动态"></ol></section><section class="table-rules"><h2>本桌约定</h2><dl><div><dt>初始积分</dt><dd>0，可为负数</dd></div><div><dt>底注</dt><dd>10 积分</dd></div><div><dt>看牌后</dt><dd>跟注翻倍</dd></div><div><dt>比牌同大</dt><dd>发起方输</dd></div><div><dt>A23</dt><dd>不计顺子</dd></div></dl><p>每次出手 30 秒，超时自动弃牌。加注可自填更大的整数；零分和负分均可继续，无需补充积分。</p></section>
           </aside>
         </div>
       </section>
     </main>
     <footer class="site-footer"><span>♠ ZHA JIN HUA 666</span><p>牌有大小，快乐不分输赢。<span>仅供好友休闲娱乐</span></p></footer>
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <dialog id="rules-dialog" class="modal rules-modal" aria-labelledby="rules-title"><div class="modal-top"><span class="eyebrow">TABLE RULES</span><button class="icon-button" data-close aria-label="关闭规则">×</button></div><h2 id="rules-title">三张牌，一起玩明白</h2><p>2—6 人好友局，全部使用虚拟积分。</p><h3>牌型从大到小</h3><div class="rank-order">豹子 <span>›</span> 顺金 <span>›</span> 金花 <span>›</span> 顺子 <span>›</span> 对子 <span>›</span> 散牌</div><ul class="rules-list"><li><b>A 始终最大。</b>顺子范围为 234 至 QKA；A23 是散牌，同花 A23 是普通金花。</li><li>相同牌型按点数比较，对子先比对子再比单张；花色不分大小，235 没有特殊规则。</li><li><b>主动比牌遇到完全相同大小，发起比牌的人输。</b>比牌只公布胜负，不公开对手手牌。</li><li>每人初始 1,000 积分，每局先付底注 10。未看牌按当前单注跟注，看牌后跟注翻倍；看牌不占用出手机会。</li><li>轮到自己时可跟注、加注、比牌或弃牌。加注金额表示新的单注；比牌费用为自己的跟注费用的两倍。</li><li>全部在线玩家准备、至少两人后，房主即可开局。进行中的牌局暂不接受新玩家。</li><li>操作倒计时结束自动弃牌；断线不会重置计时。刷新可恢复当前会话，关闭标签页后会话可能丢失。</li><li>仅剩一人时收下底池；到达最大轮数自动摊牌，同大平分，零余积分按座位顺序分配。仅自己能看到自己的手牌。</li><li>本桌不设全押和边池。积分不足可弃牌；局间可补充虚拟积分。服务器重启后房间及积分重置。</li></ul><button class="button button-gold button-wide" data-close>明白了，去开一桌</button></dialog>
+    <dialog id="rules-dialog" class="modal rules-modal" aria-labelledby="rules-title">
+      <div class="modal-top"><span class="eyebrow">TABLE RULES</span><button class="icon-button" data-close aria-label="关闭规则">×</button></div>
+      <h2 id="rules-title">三张牌，一起玩明白</h2><p>2—6 人好友局，全部使用虚拟积分。</p>
+      <h3>牌型从大到小</h3><div class="rank-order">豹子 <span>›</span> 顺金 <span>›</span> 金花 <span>›</span> 顺子 <span>›</span> 对子 <span>›</span> 散牌</div>
+      <ul class="rules-list">
+        <li><b>A 始终最大。</b>顺子范围为 234 至 QKA；A23 是散牌，同花 A23 是普通金花。相同牌型按点数比较，对子先比对子再比单张；花色不分大小，235 没有特殊规则。</li>
+        <li><b>每人初始 0 积分，允许负分。</b>零分和负分均可准备、开局及继续下注，不需要补充积分，也没有充值、提现或现金交易。每局先投入底注 10。</li>
+        <li>未看牌按当前单注跟注，看牌后跟注翻倍；看牌不占用出手机会。轮到自己时可跟注、加注、比牌或弃牌。</li>
+        <li>加注填写大于当前单注的整数，金额表示新的单注；看牌后实际投入为该金额的两倍。没有余额门槛或固定档位上限，过大的数字仍受安全计算范围限制。比牌费用为自己的跟注费用的两倍。</li>
+        <li><b>主动比牌遇到完全相同大小，发起方输。</b>多人局中未看牌的一方主动比牌时，只有被比的一方能查看双方手牌，发起方仍闷牌、仅知道胜负。场上只剩两名未出局玩家，或发起方已经看牌时，才向比牌双方亮牌；其他人看不到。获准看牌的人随后按看牌后的费用操作。</li>
+        <li>每局重新洗牌，并排除上一局整桌已经发出的全部牌，确保连续两局发牌不重合。全部在线玩家准备、至少两人后，由房主开局；进行中的牌局暂不接受新玩家。</li>
+        <li>每次出手有 30 秒，超时自动弃牌，断线不会重置倒计时。刷新可恢复当前会话；关闭标签页后会话可能丢失。</li>
+        <li>仅剩一人时收下底池；到达最大轮数自动比牌，同大平分，余数按座位顺序分配。<b>每局完全结算后，全桌手牌（包括弃牌者）公开 5 秒</b>，向结算时在房间内的玩家展示，然后自动收起。亮牌期间可准备，结束后才能开始下一局。</li>
+        <li>房主可以移出其他成员；正在参与牌局的成员被移出时会弃牌，已投入积分留在底池。被移出的会话无法再次加入这个房间。</li>
+        <li>本桌不设全押和边池，也不提供积分补充。服务器重启后房间及积分重置。</li>
+      </ul>
+      <button class="button button-gold button-wide" data-close>明白了，去开一桌</button>
+    </dialog>
     <dialog id="action-dialog" class="modal" aria-labelledby="action-dialog-title"><div class="modal-top"><span class="eyebrow">FRIENDS TABLE</span><button class="icon-button" data-close aria-label="关闭">×</button></div><h2 id="action-dialog-title"></h2><div id="action-dialog-body"></div><div id="dialog-buttons" class="dialog-buttons"></div></dialog>
     <dialog id="showdown-dialog" class="modal showdown-modal" aria-labelledby="showdown-title" aria-describedby="showdown-countdown"><div class="showdown-header"><h2 id="showdown-title">本局全桌亮牌</h2><p id="showdown-countdown" role="timer" aria-live="off"></p></div><p class="showdown-note">整桌手牌公开 5 秒，包含已弃牌的玩家。</p><div id="showdown-hands" class="showdown-grid"></div><button id="showdown-ready" class="button button-outline button-wide" data-command>准备下一局</button></dialog>
     <noscript><p class="noscript">需要启用 JavaScript 才能连接牌局。</p></noscript>

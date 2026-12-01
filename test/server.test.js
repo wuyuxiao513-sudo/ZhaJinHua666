@@ -52,8 +52,10 @@ async function startPair(t, options) {
   const a = await setupResult.connect();
   const b = await setupResult.connect();
   assert.equal((await a.command('create', { name: '小明' })).type, 'ack');
+  assert.equal(a.room.players[0].chips, 0);
   const roomId = a.room.id;
   assert.equal((await b.command('join', { roomId, name: '小红' })).type, 'ack');
+  assert(b.room.players.every(p => p.chips === 0));
   await a.command('ready', { ready: true });
   await b.command('ready', { ready: true });
   await a.command('start');
@@ -92,9 +94,35 @@ test('real WebSocket game keeps hands private, validates turns, deduplicates act
   const next = current.room.turnId === a.welcome.playerId ? a : b;
   await next.command('fold');
   assert.equal(next.room.status, 'showdown');
-  assert.equal(next.room.players.reduce((sum, p) => sum + p.chips, 0), 2000);
+  assert.equal(next.room.players.reduce((sum, p) => sum + p.chips, 0), 0);
   assert.equal(next.room.players.some(p => 'cards' in p), false);
   assert.equal(JSON.stringify(next.room.result).includes('cards'), false);
+});
+
+test('zero starting points allow negative wagers and another hand without a refill command', async t => {
+  const { a, b } = await startPair(t, { revealMs: 0 });
+  const hostId = a.welcome.playerId;
+  const guestId = b.welcome.playerId;
+  const scores = room => Object.fromEntries(room.players.map(p => [p.id, p.chips]));
+  assert.deepEqual(scores(a.room), { [hostId]: -10, [guestId]: -10 });
+  assert.equal((await a.command('raise', { amount: 1501 })).type, 'ack');
+  assert.equal(scores(a.room)[hostId], -1511);
+  assert.equal((await b.command('look')).type, 'ack');
+  assert.equal((await b.command('call')).type, 'ack');
+  assert.equal(scores(b.room)[guestId], -3012);
+  assert.equal((await a.command('compare', { targetId: guestId })).type, 'ack');
+  assert.equal(a.room.status, 'showdown');
+  const winner = a.room.result.winnerIds[0];
+  const settled = scores(a.room);
+  assert.equal(a.room.result.totalPot, 7525);
+  assert.equal(settled[hostId], -4513 + (winner === hostId ? 7525 : 0));
+  assert.equal(settled[guestId], -3012 + (winner === guestId ? 7525 : 0));
+  assert.equal((await a.command('refill')).type, 'error');
+  assert.deepEqual(scores(a.room), settled);
+  assert.equal((await a.command('ready', { ready: true })).type, 'ack');
+  assert.equal((await b.command('ready', { ready: true })).type, 'ack');
+  assert.equal((await a.command('start')).type, 'ack');
+  assert.deepEqual(scores(a.room), { [hostId]: settled[hostId] - 10, [guestId]: settled[guestId] - 10 });
 });
 
 test('session resumes same seat and private hand; replacing connection cannot disconnect the replacement', async t => {
@@ -118,7 +146,7 @@ test('session resumes same seat and private hand; replacing connection cannot di
 test('turn deadline settles through automatic folding and grace expiry clears a seat', async t => {
   const { a, b, app, roomId, connect } = await startPair(t, { turnMs: 100, reconnectGraceMs: 100 });
   await a.wait(m => m.type === 'state' && m.room.status === 'showdown');
-  assert.equal(a.room.players.reduce((sum, p) => sum + p.chips, 0), 2000);
+  assert.equal(a.room.players.reduce((sum, p) => sum + p.chips, 0), 0);
   assert.equal(a.room.lastAction.type, 'timeout');
   assert.match(a.room.lastAction.text, /超时.*弃牌/);
   const from = a.messages.length;
@@ -290,7 +318,7 @@ test('room cap rejects creation without stranding the session; host can leave du
   await b.wait(m => m.type === 'state' && m.room.status === 'showdown', from);
   assert.equal(b.room.hostId, b.welcome.playerId);
   assert.equal(b.room.players.length, 1);
-  assert.equal(b.room.players[0].chips, 1010);
+  assert.equal(b.room.players[0].chips, 10);
 });
 
 test('origin policy rejects cross-site browser connection', async t => {

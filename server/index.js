@@ -7,7 +7,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GameRoom } from './game.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const actions = new Set(['ready', 'start', 'look', 'call', 'raise', 'fold', 'compare', 'refill']);
+const actions = new Set(['ready', 'start', 'look', 'call', 'raise', 'fold', 'compare']);
 const MAX_CHAT_HISTORY = 50;
 
 function cleanChat(value) {

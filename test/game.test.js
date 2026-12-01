@@ -50,8 +50,8 @@ test('start deals unique cards, collects antes, and starts a server deadline', (
   assert.equal(room.turnId, 'p1');
   assert.equal(room.turnDeadline, 1100);
   assert.equal(new Set(room.players.flatMap(p => p.cards.map(c => `${c.rank}${c.suit}`))).size, 18);
-  assert.ok(room.players.every(p => p.chips === 990 && p.bet === 10 && p.inHand && !p.ready));
-  assert.equal(total(room), 6000);
+  assert.ok(room.players.every(p => p.chips === -10 && p.bet === 10 && p.inHand && !p.ready));
+  assert.equal(total(room), 0);
   assert.throws(() => room.addPlayer({ id: 'late', name: '迟到' }), /正在进行/);
   assert.throws(() => room.action('p1', { type: 'start' }), /尚未结束/);
 });
@@ -63,7 +63,7 @@ test('bad deck is rejected atomically before balances or ready state change', ()
   assert.throws(() => room.action('p1', { type: 'start' }), /牌组无效/);
   assert.equal(room.status, 'waiting');
   assert.equal(room.pot, 0);
-  assert.ok(room.players.every(p => p.chips === 1000 && p.ready));
+  assert.ok(room.players.every(p => p.chips === 0 && p.ready));
 });
 
 test('consecutive full tables share no dealt card, while the third hand may reuse first-hand cards', () => {
@@ -81,7 +81,7 @@ test('consecutive full tables share no dealt card, while the third hand may reus
   const third = new Set(cardKeys(room.players.flatMap(player => player.cards)));
   assert.ok([...third].every(key => !second.has(key)));
   assert.deepEqual(third, first, 'only the immediately previous deal is excluded');
-  assert.equal(total(room), 6000);
+  assert.equal(total(room), 0);
 });
 
 test('prior-hand cards remain excluded after their owners leave and new players join', () => {
@@ -222,7 +222,7 @@ test('private snapshots hide all opponents and own unlooked hand; copies cannot 
   own.players[0].chips = 0;
   own.logs[0].text = 'edited';
   assert.notEqual(room.players[1].cards[0].rank, 99);
-  assert.equal(room.players[0].chips, 990);
+  assert.equal(room.players[0].chips, -10);
   assert.notEqual(room.logs[0].text, 'edited');
   assert.throws(() => room.viewFor('outsider'), /不在/);
 });
@@ -231,77 +231,83 @@ test('blind and looked bets use different costs, raises advance base, turn rotat
   const { room } = setup(3);
   start(room);
   room.action('p1', { type: 'call' });
-  assert.equal(room.players[0].chips, 980);
+  assert.equal(room.players[0].chips, -20);
   assert.equal(room.turnId, 'p2');
   room.action('p2', { type: 'look' });
   assert.equal(room.viewFor('p2').costs.call, 20);
   assert.equal(room.viewFor('p2').costs.compare, 40);
   room.action('p2', { type: 'raise', amount: 20 });
-  assert.equal(room.players[1].chips, 950);
+  assert.equal(room.players[1].chips, -50);
   assert.equal(room.baseBet, 20);
-  assert.deepEqual(room.viewFor('p2').costs.raises, [{ amount: 50, cost: 100 }, { amount: 100, cost: 200 }, { amount: 200, cost: 400 }]);
+  assert.deepEqual(room.viewFor('p2').costs.raises, [{ amount: 50, cost: 100 }, { amount: 100, cost: 200 }, { amount: 200, cost: 400 }, { amount: 500, cost: 1000 }]);
   assert.equal(room.viewFor('p2').costs.minRaise, 21);
-  assert.equal(room.viewFor('p2').costs.maxRaise, 475);
+  assert.equal(room.viewFor('p2').costs.maxRaise, Math.floor((Number.MAX_SAFE_INTEGER - room.pot) / 2));
   room.action('p3', { type: 'call' });
-  assert.equal(room.players[2].chips, 970);
+  assert.equal(room.players[2].chips, -30);
   assert.equal(room.round, 2);
   assert.equal(room.turnId, 'p1');
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
 });
 
 test('out-of-turn and malicious betting actions do not change chips, pot or turn', () => {
   const { room } = setup(3);
   start(room);
-  for (const action of [{ type: 'raise', amount: -20 }, { type: 'raise', amount: 1e10 }, { type: 'raise', amount: 20.5 }, { type: 'raise', amount: '20' }, { type: 'raise', amount: 10 }, { type: 'compare', targetId: 'p1' }, { type: 'compare', targetId: 'outsider' }, { type: 'hack' }]) {
+  for (const action of [{ type: 'raise', amount: -20 }, { type: 'raise', amount: 20.5 }, { type: 'raise', amount: '20' }, { type: 'raise', amount: 10 }, { type: 'compare', targetId: 'p1' }, { type: 'compare', targetId: 'outsider' }, { type: 'hack' }]) {
     assert.throws(() => room.action('p1', action));
   }
   for (const type of ['call', 'raise', 'fold', 'compare']) assert.throws(() => room.action('p2', { type, amount: 20, targetId: 'p1' }), /轮到/);
   assert.equal(room.pot, 30);
   assert.equal(room.turnId, 'p1');
-  assert.ok(room.players.every(p => p.chips === 990));
+  assert.ok(room.players.every(p => p.chips === -10));
 });
 
-test('custom raises accept any affordable higher integer and have no fixed 100-chip cap', () => {
+test('custom raises work from debt without a wallet or fixed game cap', () => {
   const { room } = setup(3);
   start(room);
   room.action('p1', { type: 'raise', amount: 137 });
   assert.equal(room.baseBet, 137);
-  assert.equal(room.players[0].chips, 853);
+  assert.equal(room.players[0].chips, -147);
   room.action('p2', { type: 'look' });
   room.action('p2', { type: 'raise', amount: 211 });
   assert.equal(room.baseBet, 211);
-  assert.equal(room.players[1].chips, 568);
+  assert.equal(room.players[1].chips, -432);
   room.action('p3', { type: 'raise', amount: 678 });
   assert.equal(room.baseBet, 678);
-  assert.equal(room.players[2].chips, 312);
+  assert.equal(room.players[2].chips, -688);
   const costs = room.viewFor('p1').costs;
   assert.equal(costs.minRaise, 679);
-  assert.equal(costs.maxRaise, 853);
-  assert.equal(total(room), 3000);
+  assert.equal(costs.maxRaise, Number.MAX_SAFE_INTEGER - room.pot);
+  assert.equal(total(room), 0);
 });
 
-test('minimum and maximum raises reflect seen status and exact balance', () => {
+test('maximum raises express only precise arithmetic capacity and seen multiplier', () => {
   const { room } = setup();
   start(room);
   assert.equal(room.viewFor('p1').costs.minRaise, 11);
-  assert.equal(room.viewFor('p1').costs.maxRaise, 990);
+  assert.equal(room.viewFor('p1').costs.maxRaise, Number.MAX_SAFE_INTEGER - 20);
   room.action('p1', { type: 'look' });
-  assert.equal(room.viewFor('p1').costs.maxRaise, 495);
-  assert.throws(() => room.action('p1', { type: 'raise', amount: 496 }), /筹码不足/);
-  room.action('p1', { type: 'raise', amount: 495 });
-  assert.equal(room.players[0].chips, 0);
-  assert.equal(room.baseBet, 495);
+  const maximum = Math.floor((Number.MAX_SAFE_INTEGER - 20) / 2);
+  assert.equal(room.viewFor('p1').costs.maxRaise, maximum);
+  assert.throws(() => room.action('p1', { type: 'raise', amount: maximum + 1 }), /安全范围/);
+  room.action('p1', { type: 'raise', amount: maximum });
+  assert.equal(room.players[0].chips, -10 - maximum * 2);
+  assert.equal(room.baseBet, maximum);
   assert.equal(room.viewFor('p1').costs.maxRaise, 0);
   assert.ok(room.viewFor('p1').costs.maxRaise < room.viewFor('p1').costs.minRaise);
+  assert.equal(room.viewFor('p2').costs.canCall, false);
+  assert.equal(room.viewFor('p2').costs.canCompare, false);
   assert.deepEqual(room.viewFor('p1').costs.raises, []);
-  assert.equal(total(room), 2000);
+  assert.equal(room.players.reduce((sum, player) => sum + BigInt(player.chips), BigInt(room.pot)), 0n);
+  room.action('p2', { type: 'fold' });
+  assert.equal(room.players[0].chips, 10);
+  assert.equal(total(room), 0);
 });
 
-test('raise rejects non-integers, unsafe numbers and unaffordable values atomically', () => {
+test('raise rejects non-integers and unsafe arithmetic atomically', () => {
   const { room } = setup();
   start(room);
   const before = room.viewFor('p1');
-  for (const amount of [-1, 0, 10, 11.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, Number.MAX_VALUE, '11', null, {}, [], 991, Number.MAX_SAFE_INTEGER]) {
+  for (const amount of [-1, 0, 10, 11.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, Number.MAX_VALUE, '11', null, {}, [], Number.MAX_SAFE_INTEGER]) {
     assert.throws(() => room.action('p1', { type: 'raise', amount }));
     assert.deepEqual(room.viewFor('p1'), before);
   }
@@ -318,6 +324,48 @@ test('unsafe chip arithmetic cannot partially apply a raise', () => {
   assert.deepEqual(room.viewFor('p1'), before);
 });
 
+test('antes are validated before resetting any hand state near numeric boundaries', () => {
+  for (const balance of [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]) {
+    const { room } = setup();
+    room.players[0].chips = balance;
+    room.action('p1', { type: 'ready', ready: true });
+    room.action('p2', { type: 'ready', ready: true });
+    const before = room.viewFor('p1');
+    assert.throws(() => room.action('p1', { type: 'start' }), /安全范围/);
+    assert.deepEqual(room.viewFor('p1'), before);
+    assert.equal(room.handNumber, 0);
+    assert.equal(room.lastDeal.size, 0);
+    assert.equal(room.players[1].chips, 0);
+  }
+});
+
+test('a payment cannot overflow the score of any possible pot winner', () => {
+  const { room } = setup();
+  room.players[1].chips = Number.MAX_SAFE_INTEGER - 20;
+  start(room);
+  const before = room.viewFor('p1');
+  assert.equal(before.costs.maxRaise, 10, 'possible opponent payout is the limiting arithmetic operation');
+  assert.equal(before.costs.canCall, true);
+  assert.equal(before.costs.canCompare, false);
+  assert.throws(() => room.action('p1', { type: 'raise', amount: 11 }), /安全范围/);
+  assert.deepEqual(room.viewFor('p1'), before);
+  room.action('p1', { type: 'call' });
+  room.action('p2', { type: 'compare', targetId: 'p1' });
+  assert.equal(room.status, 'showdown');
+  assert.equal(room.players[1].chips, Number.MAX_SAFE_INTEGER);
+});
+
+test('settlement validates all payouts before mutating any winner', () => {
+  const { room } = setup();
+  start(room);
+  room.players[1].chips = Number.MAX_SAFE_INTEGER;
+  const before = room.players.map(player => player.chips);
+  assert.throws(() => room.settle(room.players, '测试'), /安全范围/);
+  assert.deepEqual(room.players.map(player => player.chips), before);
+  assert.equal(room.status, 'betting');
+  assert.equal(room.pot, 20);
+});
+
 test('equal compare eliminates initiator, charges compare cost and settles exactly once', () => {
   const { room } = setup(2, { deckFactory: equalHands });
   start(room);
@@ -326,12 +374,12 @@ test('equal compare eliminates initiator, charges compare cost and settles exact
   assert.equal(room.players[0].folded, true);
   assert.deepEqual(room.result.winnerIds, ['p2']);
   assert.equal(room.result.totalPot, 40);
-  assert.equal(room.players[0].chips, 970);
-  assert.equal(room.players[1].chips, 1030);
-  assert.equal(total(room), 2000);
+  assert.equal(room.players[0].chips, -30);
+  assert.equal(room.players[1].chips, 30);
+  assert.equal(total(room), 0);
   assert.equal(room.tick(100000), false);
   assert.throws(() => room.action('p1', { type: 'compare', targetId: 'p2' }), /不在本局/);
-  assert.equal(total(room), 2000);
+  assert.equal(total(room), 0);
   const view = room.viewFor('p1');
   assert.equal(view.self.cards.length, 3);
   assert.ok(view.players.every(p => !Object.hasOwn(p, 'cards')));
@@ -351,7 +399,7 @@ test('already-looked initiator reveals both comparison hands only to participant
   const second = room.viewFor('p2');
   const third = room.viewFor('p3');
   assert.equal(room.status, 'betting');
-  assert.equal(room.players[0].chips, 950, 'looked comparison pays 40');
+  assert.equal(room.players[0].chips, -50, 'looked comparison pays 40');
   assert.ok(room.players.slice(0, 2).every(player => player.looked));
   assert.equal(second.costs.call, 20);
   assert.equal(second.costs.compare, 40);
@@ -368,8 +416,8 @@ test('already-looked initiator reveals both comparison hands only to participant
   assert.ok(!JSON.stringify(third).includes('"rank"'));
   assert.ok(!JSON.stringify(third).includes('顺金'));
   room.action('p2', { type: 'call' });
-  assert.equal(room.players[1].chips, 970);
-  assert.equal(total(room), 3000);
+  assert.equal(room.players[1].chips, -30);
+  assert.equal(total(room), 0);
 });
 
 test('multiway blind comparison reveals both hands only to target, including when the initiator loses', () => {
@@ -379,7 +427,7 @@ test('multiway blind comparison reveals both hands only to target, including whe
   const initiator = room.viewFor('p1');
   const target = room.viewFor('p2');
   const bystander = room.viewFor('p3');
-  assert.equal(room.players[0].chips, 970, 'original blind compare fee is 20');
+  assert.equal(room.players[0].chips, -30, 'original blind compare fee is 20');
   assert.equal(room.players[0].looked, false);
   assert.equal(room.players[1].looked, true);
   assert.equal(initiator.self.cards, null);
@@ -411,10 +459,10 @@ test('winning blind initiator in a multiway compare stays blind and continues pa
   assert.equal(room.viewFor('p2').self.comparisons[0].players[0].handLabel, '豹子');
   room.action('p3', { type: 'call' });
   room.action('p1', { type: 'call' });
-  assert.equal(room.players[0].chips, 960);
+  assert.equal(room.players[0].chips, -40);
   room.action('p1', { type: 'look' });
   assert.deepEqual(room.viewFor('p1').self.comparisons, [], 'looking later does not grant past opponent-hand access');
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
 });
 
 test('blind compare with only two active players reveals to both and excludes folded bystanders', () => {
@@ -425,12 +473,12 @@ test('blind compare with only two active players reveals to both and excludes fo
   room.action('p2', { type: 'compare', targetId: 'p3' });
   assert.equal(room.status, 'showdown');
   assert.ok(room.players.slice(1).every(player => player.looked));
-  assert.equal(room.players[1].chips, 970, 'head-to-head blind fee remains 20');
+  assert.equal(room.players[1].chips, -30, 'head-to-head blind fee remains 20');
   assert.equal(room.viewFor('p2').self.comparisons.length, 1);
   assert.deepEqual(room.viewFor('p2').self.comparisons, room.viewFor('p3').self.comparisons);
   assert.deepEqual(room.viewFor('p1').self.comparisons, []);
   assert.ok(room.viewFor('p1').players.every(player => !Object.hasOwn(player, 'cards')));
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
 });
 
 test('comparison snapshots survive reconnection, cannot mutate internal records, and reset on the next hand', () => {
@@ -474,9 +522,9 @@ test('a later comparison does not grant access to earlier comparisons involving 
 
 test('failed comparison does not reveal cards or change either seen status', () => {
   const { room } = setup(3);
-  room.players[0].chips = 15;
+  room.players[0].chips = Number.MIN_SAFE_INTEGER + 10;
   start(room);
-  assert.throws(() => room.action('p1', { type: 'compare', targetId: 'p2' }), /筹码不足/);
+  assert.throws(() => room.action('p1', { type: 'compare', targetId: 'p2' }), /安全范围/);
   assert.ok(room.players.every(player => !player.looked));
   assert.ok(room.players.every(player => room.viewFor(player.id).self.comparisons.length === 0));
   assert.equal(room.viewFor('p2').self.cards, null);
@@ -489,25 +537,27 @@ test('winning compare removes target and skips eliminated seat; looked compare c
   room.action('p2', { type: 'look' });
   room.action('p2', { type: 'compare', targetId: 'p1' });
   assert.equal(room.players[0].folded, true);
-  assert.equal(room.players[1].chips, 950);
+  assert.equal(room.players[1].chips, -50);
   assert.equal(room.turnId, 'p3');
   room.action('p3', { type: 'call' });
   assert.equal(room.turnId, 'p2');
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
 });
 
-test('insufficient funds do not permit partial payment, but folding stays available', () => {
+test('zero and negative scores still allow ante, call, raise, compare and later readiness', () => {
   const { room } = setup();
-  room.players[0].chips = 10;
+  assert.ok(room.players.every(player => player.chips === 0));
   start(room);
-  assert.equal(room.players[0].chips, 0);
-  assert.throws(() => room.action('p1', { type: 'call' }), /筹码不足/);
-  assert.throws(() => room.action('p1', { type: 'raise', amount: 20 }), /筹码不足/);
-  assert.equal(room.baseBet, 10);
-  assert.equal(room.pot, 20);
-  room.action('p1', { type: 'fold' });
+  assert.equal(room.players[0].chips, -10);
+  room.action('p1', { type: 'call' });
+  room.action('p2', { type: 'raise', amount: 2000 });
+  room.action('p1', { type: 'compare', targetId: 'p2' });
   assert.equal(room.status, 'showdown');
-  assert.equal(room.players[1].chips, 1010);
+  assert.equal(room.players[0].chips, -4020);
+  assert.equal(room.players[1].chips, 4020);
+  start(room);
+  assert.equal(room.players[0].chips, -4030);
+  assert.equal(total(room), 0);
 });
 
 test('disconnect preserves seat and private hand, reconnect does not extend deadline', () => {
@@ -538,7 +588,7 @@ test('deadline automatically folds and late actions cannot act after expiration'
   assert.equal(room.tick(1200), true);
   assert.equal(room.status, 'showdown');
   assert.deepEqual(room.result.winnerIds, ['p3']);
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
   assert.equal(room.viewFor('p3').lastAction.type, 'timeout');
   assert.match(room.viewFor('p3').lastAction.text, /玩家2.*超时.*弃牌/);
 });
@@ -579,7 +629,7 @@ test('active kick folds and advances current player while retaining contributed 
   assert.equal(room.players.length, 3);
   assert.equal(room.viewFor('p1').lastAction.type, 'kick');
   assert.match(room.viewFor('p1').lastAction.text, /玩家2.*自动弃牌/);
-  assert.equal(total(room) + kicked.chips, 4000);
+  assert.equal(total(room) + kicked.chips, 0);
 });
 
 test('kick of last opponent settles once and keeps the kick visible over the payout log', () => {
@@ -588,10 +638,10 @@ test('kick of last opponent settles once and keeps the kick visible over the pay
   const kicked = room.kick('p1', 'p2');
   assert.equal(room.status, 'showdown');
   assert.deepEqual(room.result.winnerIds, ['p1']);
-  assert.equal(room.players[0].chips, 1010);
+  assert.equal(room.players[0].chips, 10);
   assert.equal(room.pot, 0);
   assert.equal(room.viewFor('p1').lastAction.type, 'kick');
-  assert.equal(total(room) + kicked.chips, 2000);
+  assert.equal(total(room) + kicked.chips, 0);
   assert.equal(room.tick(5000), false);
 });
 
@@ -626,7 +676,7 @@ test('leaving current player advances correctly; leaving off-turn may settle wit
   room.removePlayer('p3');
   assert.equal(room.status, 'showdown');
   assert.deepEqual(room.result.winnerIds, ['p2']);
-  assert.equal(room.players[0].chips, 1020);
+  assert.equal(room.players[0].chips, 20);
 });
 
 test('off-turn departure preserves the current clock and skips the removed seat later', () => {
@@ -653,7 +703,7 @@ test('automatic showdown uses best surviving hand and ties split with seat-order
   assert.equal(room.result.totalPot, 5);
   assert.deepEqual(room.result.winnerIds, ['p1', 'p2']);
   assert.deepEqual({ ...room.result.payouts }, { p1: 3, p2: 2 });
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
   const view = room.viewFor('p3');
   view.result.winnerIds.push('p3');
   view.result.payouts.p1 = 500;
@@ -668,7 +718,7 @@ test('round limit selects strongest hand and terminates repeated calls', () => {
   assert.equal(room.status, 'showdown');
   assert.deepEqual(room.result.winnerIds, ['p3']);
   assert.equal(room.result.totalPot, 90);
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
   assert.equal(room.viewFor('p1').lastAction.type, 'showdown');
 });
 
@@ -687,23 +737,25 @@ test('next hand resets ready/cards/bets, rotates opener, and excludes offline se
   assert.equal(room.players[2].bet, 0);
   assert.equal(room.viewFor('p1').self.cards, null);
   assert.equal(room.pot, 20);
-  assert.equal(total(room), 3000);
+  assert.equal(total(room), 0);
 });
 
-test('refill is explicit and only between hands; it clears ready without giving extra to rich players', () => {
+test('refill no longer exists and cannot change scores or readiness', () => {
   const { room } = setup();
-  assert.throws(() => room.action('p1', { type: 'refill' }), /充足/);
+  assert.throws(() => room.action('p1', { type: 'refill' }), /未知操作/);
   start(room);
   assert.throws(() => room.action('p1', { type: 'ready' }), /进行中/);
-  assert.throws(() => room.action('p1', { type: 'refill' }), /结束后/);
+  assert.throws(() => room.action('p1', { type: 'refill' }), /未知操作/);
   room.action('p1', { type: 'fold' });
   room.action('p1', { type: 'ready', ready: true });
-  room.action('p1', { type: 'refill' });
-  assert.equal(room.players[0].chips, 1000);
-  assert.equal(room.players[0].ready, false);
+  const before = room.viewFor('p1');
+  assert.throws(() => room.action('p1', { type: 'refill' }), /未知操作/);
+  assert.deepEqual(room.viewFor('p1'), before);
+  assert.equal(room.players[0].chips, -10);
+  assert.equal(room.players[0].ready, true);
 });
 
-test('all legal action sequences preserve total chips and nonnegative balances', () => {
+test('legal action sequences preserve zero-sum points while allowing negative balances', () => {
   // Seeded PRNG makes broad action coverage repeatable when a regression fails.
   let seed = 0x12345678;
   const random = max => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % max; };
@@ -718,14 +770,14 @@ test('all legal action sequences preserve total chips and nonnegative balances',
       const choice = random(5);
       step++;
       if (choice === 0) room.action(actor.id, { type: 'fold' });
-      else if (choice === 1 && actor.chips >= room.cost(actor) * 2) room.action(actor.id, { type: 'compare', targetId: room.activePlayers().find(p => p.id !== actor.id).id });
-      else if (choice === 2 && Math.floor(actor.chips / (actor.looked ? 2 : 1)) > room.baseBet) {
-        const max = Math.floor(actor.chips / (actor.looked ? 2 : 1));
+      else if (choice === 1 && room.viewFor(actor.id).costs.canCompare) room.action(actor.id, { type: 'compare', targetId: room.activePlayers().find(p => p.id !== actor.id).id });
+      else if (choice === 2 && room.viewFor(actor.id).costs.maxRaise > room.baseBet) {
+        const max = Math.min(room.baseBet + 100000, room.viewFor(actor.id).costs.maxRaise);
         room.action(actor.id, { type: 'raise', amount: room.baseBet + 1 + random(max - room.baseBet) });
       }
-      else room.action(actor.id, { type: actor.chips >= room.cost(actor) ? 'call' : 'fold' });
+      else room.action(actor.id, { type: room.viewFor(actor.id).costs.canCall ? 'call' : 'fold' });
       assert.equal(total(room), expected);
-      assert.ok(room.players.every(p => Number.isInteger(p.chips) && p.chips >= 0));
+      assert.ok(room.players.every(p => Number.isSafeInteger(p.chips)));
       assert.ok(step <= room.maxRounds * room.participantCount);
     }
   }

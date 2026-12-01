@@ -6,6 +6,7 @@ const storage = {
 const suits = { S: '♠', H: '♥', D: '♦', C: '♣' };
 const ranks = { 11: 'J', 12: 'Q', 13: 'K', 14: 'A' };
 const number = (value) => Number(value || 0).toLocaleString('zh-CN');
+const points = (value) => Number(value) < 0 ? `−${number(Math.abs(Number(value)))}` : number(value);
 let socket;
 let room = null;
 let connected = false;
@@ -300,7 +301,7 @@ function renderShowdownReveal() {
   revealDeadline = reveal.endsAt;
   const me = myPlayer();
   $('showdown-ready').textContent = me?.ready ? '已准备 · 点击取消' : '准备下一局';
-  $('showdown-ready').dataset.unavailable = String(!me || (!me.ready && me.chips < room.ante));
+  $('showdown-ready').dataset.unavailable = String(!me);
   updateDisabled();
   updateShowdownCountdown();
   if (!$('showdown-dialog').open) $('showdown-dialog').showModal();
@@ -458,8 +459,11 @@ function renderSeats() {
       else if (room.status === 'betting') status = !player.inHand ? '本局旁观' : player.folded ? '已出局' : `${player.looked ? '已看牌' : '未看牌'} · 已投 ${number(player.bet)}`;
       else if (player.ready) status = '已准备';
       else if (room.result?.winnerIds.includes(player.id)) status = '本局赢家';
-      seat.append(avatar, name, element('div', 'seat-money', number(player.chips)), element('div', 'seat-state', status));
-      seat.setAttribute('aria-label', `${player.name}，${number(player.chips)} 积分，${status}`);
+      const score = element('div', 'seat-money', points(player.chips));
+      score.dataset.negative = String(player.chips < 0);
+      score.setAttribute('aria-label', `当前积分${player.chips < 0 ? '负' : ''}${number(Math.abs(player.chips))}`);
+      seat.append(avatar, name, score, element('div', 'seat-state', status));
+      seat.setAttribute('aria-label', `${player.name}，${player.chips < 0 ? '负' : ''}${number(Math.abs(player.chips))} 积分，${status}`);
     }
     $('seats').append(seat);
   }
@@ -505,18 +509,17 @@ function renderActions() {
     const readyCount = online.filter((p) => p.ready).length;
     const canStart = online.length >= 2 && online.every((p) => p.ready) && !room.revealEndsAt;
     $('action-description').textContent = room.revealEndsAt ? '本局公开亮牌中，可以准备，亮牌结束后再开局。' : online.length < 2 ? '一桌好时光，从邀请一位朋友开始。' : `${readyCount} / ${online.length} 人已准备${canStart ? '，等待房主开局。' : '，准备好后由房主开始。'}`;
-    actions.append(button(me.ready ? '取消准备' : room.status === 'showdown' ? '准备下一局' : '我准备好了', 'ready', { ready: !me.ready }, !me.ready && me.chips < room.ante, me.ready ? 'button-outline' : 'button-gold'));
+    actions.append(button(me.ready ? '取消准备' : room.status === 'showdown' ? '准备下一局' : '我准备好了', 'ready', { ready: !me.ready }, false, me.ready ? 'button-outline' : 'button-gold'));
     if (room.hostId === playerId) actions.append(button('开始牌局', 'start', {}, !canStart, me.ready && canStart ? 'button-gold' : 'button-outline'));
-    if (me.chips < 1000) actions.append(button('补充积分', 'refill'));
-    $('action-help').textContent = '全员准备后由房主开局 · 开局每人投入底注 10 · 局间积分不足可补充';
+    $('action-help').textContent = '初始 0 积分 · 积分可以为负，无需补充 · 开局每人投入底注 10';
   } else {
     $('action-description').textContent = myTurn ? '轮到你了，从容出手。' : me.folded ? '你已退出本局，稍等朋友们完成牌局。' : !me.inHand ? '本局正在进行，下一局一起加入。' : `等待 ${playerName(room.turnId)} 出手，你可以先看牌。`;
     const canAct = myTurn && me.inHand && !me.folded;
     actions.append(button(me.looked ? '已看牌' : '看牌', 'look', {}, !me.inHand || me.folded || me.looked));
-    actions.append(button('跟注', 'call', {}, !canAct || me.chips < room.costs.call, 'button-gold', `${number(room.costs.call)} 积分`));
+    actions.append(button('跟注', 'call', {}, !canAct || room.costs.canCall === false, 'button-gold', `${number(room.costs.call)} 积分`));
     const canRaise = room.costs.maxRaise >= room.costs.minRaise;
     actions.append(button('加注', showRaise, {}, !canAct || !canRaise));
-    actions.append(button('比牌', showCompare, {}, !canAct || me.chips < room.costs.compare, 'button-outline', `${number(room.costs.compare)} 积分`));
+    actions.append(button('比牌', showCompare, {}, !canAct || room.costs.canCompare === false, 'button-outline', `${number(room.costs.compare)} 积分`));
     actions.append(button('弃牌', showFold, {}, !canAct, 'button-danger'));
     $('action-help').textContent = `当前单注 ${number(room.baseBet)} · ${me.looked ? '你已看牌，跟注为双倍单注' : '未看牌按单注跟注'} · 超时自动弃牌`;
   }
@@ -626,7 +629,7 @@ function showRaise() {
   const me = myPlayer();
   const min = room.costs.minRaise;
   const max = room.costs.maxRaise;
-  openDialog('自定义加注', `输入新的单注，范围 ${number(min)}—${number(max)}。没有固定档位上限，实际投入不能超过你的余额。`);
+  openDialog('自定义加注', `输入大于当前单注 ${number(room.baseBet)} 的整数。积分可以为负，无需补充。${me.looked ? '你已看牌，本次实际投入为新单注的两倍。' : '本次实际投入等于新单注。'}`);
   dialogContext = { roomId: room.id, handNumber: room.handNumber, turnId: room.turnId };
   const form = element('form', 'custom-raise-form');
   const label = element('label', 'field-label', '新的单注（整数）');
@@ -651,14 +654,14 @@ function showRaise() {
     const amount = Number(input.value);
     const valid = /^\d+$/.test(input.value) && Number.isSafeInteger(amount) && amount >= min && amount <= max;
     submit.dataset.unavailable = String(!valid);
-    summary.textContent = valid ? `新的单注 ${number(amount)} · 实际投入 ${number(amount * (me.looked ? 2 : 1))} 积分${me.looked ? '（已看牌 ×2）' : ''}` : `请输入 ${number(min)}—${number(max)} 之间的整数。`;
+    summary.textContent = valid ? `新的单注 ${number(amount)} · 实际投入 ${number(amount * (me.looked ? 2 : 1))} 积分${me.looked ? '（已看牌 ×2）' : ''}` : !Number.isFinite(amount) || amount > max ? '加注数字过大，请调低金额。' : `请输入不小于 ${number(min)} 的整数。`;
     summary.classList.toggle('is-invalid', !valid);
     updateDisabled();
   };
   input.addEventListener('input', preview);
   const quick = element('div', 'raise-quick-options');
-  [...new Set([min, Math.min(max, Math.max(min, room.baseBet * 2)), max])].filter(value => value >= min && value <= max).forEach(value => {
-    const option = element('button', 'button button-outline', value === max ? `余额上限 ${number(value)}` : number(value));
+  [...new Set([min, room.baseBet * 2, room.baseBet + 100])].filter(value => Number.isSafeInteger(value) && value >= min && value <= max).forEach(value => {
+    const option = element('button', 'button button-outline', number(value));
     option.type = 'button';
     option.addEventListener('click', () => { input.value = String(value); preview(); });
     quick.append(option);
