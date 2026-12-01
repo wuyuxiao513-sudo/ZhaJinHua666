@@ -5,7 +5,7 @@ import { createDeck } from '../server/ranking.js';
 
 function setup(count = 2, overrides = {}) {
   let clock = 1000;
-  const room = new GameRoom({ id: '123456', now: () => clock, turnMs: 100, revealMs: 0, deckFactory: createDeck, ...overrides });
+  const room = new GameRoom({ id: '123456', ante: 10, now: () => clock, turnMs: 100, revealMs: 0, deckFactory: createDeck, ...overrides });
   for (let i = 1; i <= count; i++) room.addPlayer({ id: `p${i}`, name: `玩家${i}` });
   return { room, setTime(value) { clock = value; } };
 }
@@ -40,6 +40,31 @@ test('waiting room validates players, maximum capacity, ready state and host aut
   assert.throws(() => room.action('p1', { type: 'ready', ready: 'true' }), /无效/);
   for (let i = 3; i <= 6; i++) room.addPlayer({ id: `p${i}`, name: `好友${i}` });
   assert.throws(() => room.addPlayer({ id: 'p7', name: '第七人' }), /已满/);
+});
+
+test('actual default ante is one point and all blind/seen arithmetic starts from it', () => {
+  const room = new GameRoom({ id: 'default-ante', now: () => 1000, revealMs: 0, deckFactory: createDeck });
+  room.addPlayer({ id: 'p1', name: '玩家1' });
+  room.addPlayer({ id: 'p2', name: '玩家2' });
+  assert.equal(room.ante, 1);
+  assert.equal(room.baseBet, 1);
+  start(room);
+  assert.equal(room.pot, 2);
+  assert.ok(room.players.every(player => player.chips === -1 && player.bet === 1));
+  assert.equal(room.viewFor('p1').costs.call, 1);
+  assert.equal(room.viewFor('p1').costs.compare, 2);
+  assert.equal(room.viewFor('p1').costs.minRaise, 2);
+  room.action('p1', { type: 'call' });
+  room.action('p2', { type: 'look' });
+  assert.equal(room.viewFor('p2').costs.call, 2);
+  room.action('p2', { type: 'raise', amount: 3 });
+  assert.equal(room.players[1].chips, -7);
+  assert.equal(room.pot, 9);
+  room.action('p1', { type: 'compare', targetId: 'p2' });
+  assert.equal(room.result.totalPot, 15);
+  assert.equal(room.players[0].chips, -8);
+  assert.equal(room.players[1].chips, 8);
+  assert.equal(total(room), 0);
 });
 
 test('start deals unique cards, collects antes, and starts a server deadline', () => {
@@ -386,14 +411,16 @@ test('equal compare eliminates initiator, charges compare cost and settles exact
   assert.ok(!Object.hasOwn(view.result, 'cards'));
   assert.equal(view.lastAction.type, 'compare');
   assert.match(view.lastAction.text, /玩家1 出局/);
-  assert.equal(view.self.comparisons[0].winnerId, 'p2');
-  assert.equal(room.viewFor('p2').self.comparisons[0].winnerId, 'p2');
+  assert.deepEqual(view.self.comparisons, []);
+  assert.deepEqual(room.viewFor('p2').self.comparisons, []);
+  assert.ok(room.players.every(player => !player.looked));
 });
 
-test('already-looked initiator reveals both comparison hands only to participants and applies seen costs', () => {
+test('both seen players receive both comparison hands while bystanders receive none', () => {
   const { room } = setup(3);
   start(room);
   room.action('p1', { type: 'look' });
+  room.action('p2', { type: 'look' });
   room.action('p1', { type: 'compare', targetId: 'p2' });
   const first = room.viewFor('p1');
   const second = room.viewFor('p2');
@@ -418,6 +445,80 @@ test('already-looked initiator reveals both comparison hands only to participant
   room.action('p2', { type: 'call' });
   assert.equal(room.players[1].chips, -30);
   assert.equal(total(room), 0);
+});
+
+test('mixed seen/blind compares disclose only to the seen player in either initiation direction', () => {
+  for (const seenId of ['p1', 'p2']) {
+    for (const winnerId of ['p1', 'p2']) {
+      const { room } = setup(3, {
+        deckFactory: winnerId === 'p1'
+          ? () => fullDeckStartingWith(cards([14, 14, 14], ['S', 'H', 'D']))
+          : createDeck,
+      });
+      start(room);
+      const blindId = seenId === 'p1' ? 'p2' : 'p1';
+      room.action(seenId, { type: 'look' });
+      room.action('p1', { type: 'compare', targetId: 'p2' });
+      assert.equal(room.status, 'betting');
+      assert.equal(room.activePlayers().length, 2);
+      assert.equal(room.player('p1').chips, seenId === 'p1' ? -50 : -30);
+      assert.equal(room.player(seenId).looked, true);
+      assert.equal(room.player(blindId).looked, false);
+      const record = room.viewFor(seenId).self.comparisons[0];
+      assert.equal(record.winnerId, winnerId);
+      assert.equal(record.players.length, 2);
+      assert.ok(record.players.every(player => player.cards.length === 3 && player.handLabel));
+      assert.deepEqual(room.viewFor(blindId).self.comparisons, []);
+      assert.equal(room.viewFor(blindId).self.cards, null);
+      assert.ok(!JSON.stringify(room.viewFor(blindId)).includes('"rank"'));
+      assert.deepEqual(room.viewFor('p3').self.comparisons, []);
+      assert.ok(!JSON.stringify(room.viewFor('p3')).includes('"rank"'));
+      room.setConnected(blindId, false);
+      room.setConnected(blindId, true);
+      assert.deepEqual(room.viewFor(blindId).self.comparisons, []);
+      if (winnerId === blindId) {
+        assert.equal(room.viewFor(blindId).costs.call, 10);
+        assert.equal(room.viewFor(blindId).costs.compare, 20);
+        room.action(blindId, { type: 'look' });
+        assert.deepEqual(room.viewFor(blindId).self.comparisons, [], 'later looking never grants the earlier private receipt');
+      }
+      assert.equal(total(room), 0);
+    }
+  }
+});
+
+test('mixed heads-up compare keeps the blind flag and private history unchanged despite public settlement reveal', () => {
+  for (const seenId of ['p1', 'p2']) {
+    const { room } = setup(2, { revealMs: 5000 });
+    start(room);
+    const blindId = seenId === 'p1' ? 'p2' : 'p1';
+    room.action(seenId, { type: 'look' });
+    room.action('p1', { type: 'compare', targetId: 'p2' });
+    assert.equal(room.status, 'showdown');
+    assert.equal(room.player(blindId).looked, false);
+    assert.deepEqual(room.viewFor(blindId).self.comparisons, []);
+    assert.equal(room.viewFor(seenId).self.comparisons.length, 1);
+    assert.equal(room.viewFor(blindId).reveal.players.length, 2);
+    assert.equal(total(room), 0);
+  }
+});
+
+test('reaching two survivors alone neither flips their hands nor ends the hand', () => {
+  const { room } = setup(3);
+  start(room);
+  room.action('p1', { type: 'fold' });
+  assert.equal(room.status, 'betting');
+  assert.equal(room.activePlayers().length, 2);
+  assert.equal(room.turnId, 'p2');
+  assert.equal(room.result, null);
+  assert.equal(room.reveal, null);
+  assert.ok(room.activePlayers().every(player => !player.looked));
+  assert.ok(room.players.every(player => room.viewFor(player.id).self.cards === null));
+  assert.ok(room.players.every(player => room.viewFor(player.id).self.comparisons.length === 0));
+  room.action('p2', { type: 'call' });
+  room.action('p3', { type: 'call' });
+  assert.equal(room.status, 'betting');
+  assert.ok(room.activePlayers().every(player => !player.looked));
 });
 
 test('multiway blind comparison reveals both hands only to target, including when the initiator loses', () => {
@@ -465,19 +566,24 @@ test('winning blind initiator in a multiway compare stays blind and continues pa
   assert.equal(total(room), 0);
 });
 
-test('blind compare with only two active players reveals to both and excludes folded bystanders', () => {
-  const { room } = setup(3);
+test('both-blind final compare has no private receipt or seen changes but still reveals publicly on settlement', () => {
+  const { room, setTime } = setup(3, { revealMs: 5000 });
   start(room);
   room.action('p1', { type: 'fold' });
   assert.equal(room.activePlayers().length, 2);
   room.action('p2', { type: 'compare', targetId: 'p3' });
   assert.equal(room.status, 'showdown');
-  assert.ok(room.players.slice(1).every(player => player.looked));
+  assert.ok(room.players.slice(1).every(player => !player.looked));
   assert.equal(room.players[1].chips, -30, 'head-to-head blind fee remains 20');
-  assert.equal(room.viewFor('p2').self.comparisons.length, 1);
-  assert.deepEqual(room.viewFor('p2').self.comparisons, room.viewFor('p3').self.comparisons);
+  assert.deepEqual(room.viewFor('p2').self.comparisons, []);
+  assert.deepEqual(room.viewFor('p3').self.comparisons, []);
   assert.deepEqual(room.viewFor('p1').self.comparisons, []);
   assert.ok(room.viewFor('p1').players.every(player => !Object.hasOwn(player, 'cards')));
+  assert.ok(room.players.every(player => room.viewFor(player.id).reveal.players.length === 3));
+  setTime(room.revealEndsAt);
+  room.tick();
+  assert.ok(room.players.every(player => room.viewFor(player.id).reveal === null));
+  assert.ok(room.players.every(player => room.viewFor(player.id).self.comparisons.length === 0));
   assert.equal(total(room), 0);
 });
 
@@ -513,10 +619,10 @@ test('a later comparison does not grant access to earlier comparisons involving 
   room.action('p2', { type: 'compare', targetId: 'p3' });
   assert.equal(room.viewFor('p2').self.comparisons.length, 2);
   assert.equal(room.viewFor('p1').self.comparisons.length, 0, 'first blind initiator was never authorized');
-  const thirdRecords = room.viewFor('p3').self.comparisons;
-  assert.equal(thirdRecords.length, 1);
-  assert.ok(thirdRecords[0].id > firstId);
-  assert.ok(thirdRecords[0].players.every(player => player.id !== 'p1'));
+  const secondRecord = room.viewFor('p2').self.comparisons[1];
+  assert.ok(secondRecord.id > firstId);
+  assert.ok(secondRecord.players.every(player => player.id !== 'p1'));
+  assert.deepEqual(room.viewFor('p3').self.comparisons, [], 'blind target does not receive the seen initiator receipt');
   assert.deepEqual(room.viewFor('p4').self.comparisons, []);
 });
 

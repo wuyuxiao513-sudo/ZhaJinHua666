@@ -35,6 +35,8 @@ const motionTimers = new WeakMap();
 let dialogContext = null;
 let revealScope = null;
 let revealDeadline = null;
+let bubbleRoomId = null;
+const seatBubbles = new Map();
 const requestId = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 
 function element(tag, className, text) {
@@ -101,7 +103,7 @@ function command(type, data = {}) {
 
 function revealMobileOutcome(previousRoom) {
   if ($('showdown-dialog').open) return;
-  if (!matchMedia('(max-width: 520px)').matches || !previousRoom
+  if (!previousRoom
       || previousRoom.id !== room.id || previousRoom.handNumber !== room.handNumber) return;
   const settled = previousRoom.status === 'betting' && room.status === 'showdown' && room.result;
   const revealed = room.status === 'betting' && !previousRoom.self?.cards?.length && room.self?.cards?.length;
@@ -114,7 +116,8 @@ function revealMobileOutcome(previousRoom) {
     if (!room || room.id !== expectedRoom || room.handNumber !== expectedHand) return;
     const target = compared ? $('private-comparisons') : settled ? $('result-banner') : document.querySelector('.hand-panel');
     const rect = target.getBoundingClientRect();
-    const dockTop = document.querySelector('.action-panel').getBoundingClientRect().top;
+    const dock = document.querySelector('.action-panel');
+    const dockTop = getComputedStyle(dock).position === 'fixed' ? Math.min(window.innerHeight, dock.getBoundingClientRect().top) : window.innerHeight;
     if (rect.top >= 16 && rect.bottom <= dockTop - 16) return;
     // Center the new outcome in the usable viewport above the fixed action dock.
     const top = window.scrollY + rect.top - Math.max(16, (dockTop - rect.height) / 2);
@@ -172,8 +175,9 @@ function connect() {
       room.chat ||= [];
       if (!room.chat.some(entry => entry.id === message.message.id)) {
         room.chat.push(message.message);
-        room.chat = room.chat.slice(-100);
+        room.chat = room.chat.slice(-50);
         renderChat(true);
+        showSeatBubble(message.message);
       }
     } else if (message.type === 'ack') {
       if (message.requestId === pending) clearPending();
@@ -233,6 +237,34 @@ function makeCard(card, empty = false) {
 
 function myPlayer() { return room?.players.find((player) => player.id === playerId); }
 function playerName(id) { return room?.players.find((player) => player.id === id)?.name || '玩家'; }
+
+function updateDockHeight() {
+  const dock = document.querySelector('.action-panel');
+  if (!dock || !room) return;
+  document.documentElement.style.setProperty('--action-dock-height', `${Math.ceil(dock.getBoundingClientRect().height)}px`);
+}
+
+function comparisonVisibility(target) {
+  const me = myPlayer();
+  const activeCount = room.players.filter(player => player.inHand && !player.folded).length;
+  if (me.looked && target.looked) return { key: 'both-looked', label: '双方可看牌', text: '双方均已看牌，本次仅你和对方能查看双方手牌，其他人看不到。' };
+  if (me.looked) return { key: 'self-looked', label: '仅你可看牌', text: '只有你已经看牌，本次仅你能查看双方手牌；对方仍保持闷牌，只知道胜负。' };
+  if (target.looked) return { key: 'target-looked', label: '仅对方可看牌', text: '只有对方已经看牌，本次仅对方能查看双方手牌；你仍保持闷牌，只知道胜负。' };
+  if (activeCount > 2) return { key: 'blind-multiplayer', label: '对方看牌，你仍闷牌', text: '双方都未看牌且场上多于两人，本次仅对方能查看双方手牌，并转为已看牌；你保持闷牌，只知道胜负。' };
+  return { key: 'blind-final-two', label: '双方保持闷牌', text: '双方均未看牌且场上仅剩两人，本次比牌不会私下翻牌，也不会将任何一方改为已看牌。本局结算后仍会按规则全桌公开亮牌 5 秒。' };
+}
+
+function refreshCompareChoices() {
+  document.querySelectorAll('[data-compare-target]').forEach(node => {
+    const target = room.players.find(player => player.id === node.dataset.compareTarget && player.inHand && !player.folded);
+    node.dataset.unavailable = String(!target);
+    const subtitle = node.querySelector('span');
+    if (!target) { if (subtitle) subtitle.textContent = '已退出本局'; return; }
+    const visibility = comparisonVisibility(target);
+    if (subtitle) subtitle.textContent = `${target.looked ? '对方已看' : '对方未看'} · ${visibility.label}`;
+    node.title = visibility.text;
+  });
+}
 
 function pulse(node, className) {
   clearTimeout(motionTimers.get(node));
@@ -437,7 +469,48 @@ function sendChat(event) {
   chatPendingTimer = setTimeout(() => finishChat(false, '暂未收到发送确认，请查看聊天记录后再决定是否重发。'), 10000);
 }
 
+function clearSeatBubbles() {
+  for (const bubble of seatBubbles.values()) clearTimeout(bubble.timer);
+  seatBubbles.clear();
+  bubbleRoomId = null;
+  document.querySelectorAll('.seat-chat-bubble').forEach(node => node.remove());
+}
+
+function addSeatBubble(seat, bubble) {
+  seat.querySelector('.seat-chat-bubble')?.remove();
+  const node = element('div', 'seat-chat-bubble', bubble.text);
+  node.title = bubble.text;
+  node.setAttribute('role', 'status');
+  seat.append(node);
+}
+
+function showSeatBubble(entry) {
+  if (!room || !room.players.some(player => player.id === entry.playerId)) return;
+  if (bubbleRoomId !== room.id) { clearSeatBubbles(); bubbleRoomId = room.id; }
+  const prior = seatBubbles.get(entry.playerId);
+  if (prior) clearTimeout(prior.timer);
+  const bubble = { text: entry.text, expiresAt: Date.now() + 6000, timer: null };
+  const expectedRoom = room.id;
+  bubble.timer = setTimeout(() => {
+    if (seatBubbles.get(entry.playerId) !== bubble) return;
+    seatBubbles.delete(entry.playerId);
+    if (room?.id === expectedRoom) {
+      [...$('seats').children].find(seat => seat.dataset.playerId === entry.playerId)?.querySelector('.seat-chat-bubble')?.remove();
+    }
+  }, 6000);
+  seatBubbles.set(entry.playerId, bubble);
+  const seat = [...$('seats').children].find(node => node.dataset.playerId === entry.playerId);
+  if (seat) addSeatBubble(seat, bubble);
+}
+
 function renderSeats() {
+  if (bubbleRoomId && bubbleRoomId !== room.id) clearSeatBubbles();
+  for (const [id, bubble] of seatBubbles) {
+    if (!room.players.some(player => player.id === id) || bubble.expiresAt <= Date.now()) {
+      clearTimeout(bubble.timer);
+      seatBubbles.delete(id);
+    }
+  }
   $('seats').replaceChildren();
   for (let index = 0; index < 6; index += 1) {
     const player = room.players[index];
@@ -446,8 +519,12 @@ function renderSeats() {
       seat.classList.add('empty-seat');
       seat.append(element('div', 'seat-avatar', '＋'), element('div', 'seat-name', '等朋友入座'));
     } else {
+      seat.dataset.playerId = player.id;
+      const eliminated = player.inHand && player.folded;
       seat.classList.toggle('current', room.status === 'betting' && room.turnId === player.id);
-      seat.classList.toggle('folded', room.status === 'betting' && (player.folded || !player.inHand));
+      seat.classList.toggle('folded', eliminated);
+      seat.classList.toggle('eliminated', eliminated);
+      seat.classList.toggle('spectating', room.status === 'betting' && !player.inHand);
       seat.classList.toggle('offline', !player.connected);
       const avatar = element('div', `seat-avatar tone-${index}`, Array.from(player.name)[0] || '友');
       avatar.setAttribute('aria-hidden', 'true');
@@ -455,14 +532,18 @@ function renderSeats() {
       name.title = player.name;
       if (player.id === playerId) name.append(element('span', 'me-tag', '我'));
       let status = player.id === room.hostId ? '房主' : '等待准备';
-      if (!player.connected) status = '暂时离线';
-      else if (room.status === 'betting') status = !player.inHand ? '本局旁观' : player.folded ? '已出局' : `${player.looked ? '已看牌' : '未看牌'} · 已投 ${number(player.bet)}`;
+      if (eliminated) status = player.ready ? '已准备下一局' : !player.connected ? '已淘汰 · 暂时离线' : '本局已淘汰';
+      else if (!player.connected) status = '暂时离线';
+      else if (room.status === 'betting') status = !player.inHand ? '本局旁观' : `${player.looked ? '已看牌' : '未看牌'} · 已投 ${number(player.bet)}`;
       else if (player.ready) status = '已准备';
       else if (room.result?.winnerIds.includes(player.id)) status = '本局赢家';
       const score = element('div', 'seat-money', points(player.chips));
       score.dataset.negative = String(player.chips < 0);
       score.setAttribute('aria-label', `当前积分${player.chips < 0 ? '负' : ''}${number(Math.abs(player.chips))}`);
       seat.append(avatar, name, score, element('div', 'seat-state', status));
+      if (eliminated) seat.append(element('span', 'elimination-badge', '已淘汰'));
+      const bubble = seatBubbles.get(player.id);
+      if (bubble) addSeatBubble(seat, bubble);
       seat.setAttribute('aria-label', `${player.name}，${player.chips < 0 ? '负' : ''}${number(Math.abs(player.chips))} 积分，${status}`);
     }
     $('seats').append(seat);
@@ -504,6 +585,11 @@ function renderActions() {
   if (!me) return;
   const playing = room.status === 'betting';
   const myTurn = playing && room.turnId === playerId;
+  const eliminated = Boolean(me.inHand && me.folded);
+  document.querySelector('.action-panel').classList.toggle('is-eliminated', eliminated);
+  $('personal-status').dataset.status = eliminated ? 'eliminated' : playing ? me.inHand ? 'active' : 'spectating' : 'waiting';
+  $('personal-status').hidden = !eliminated;
+  $('personal-status').textContent = eliminated ? playing ? '本局已淘汰 · 正在观战，下一局可继续' : '本局已淘汰 · 可以准备下一局' : '';
   if (!playing) {
     const online = room.players.filter((p) => p.connected);
     const readyCount = online.filter((p) => p.ready).length;
@@ -511,9 +597,9 @@ function renderActions() {
     $('action-description').textContent = room.revealEndsAt ? '本局公开亮牌中，可以准备，亮牌结束后再开局。' : online.length < 2 ? '一桌好时光，从邀请一位朋友开始。' : `${readyCount} / ${online.length} 人已准备${canStart ? '，等待房主开局。' : '，准备好后由房主开始。'}`;
     actions.append(button(me.ready ? '取消准备' : room.status === 'showdown' ? '准备下一局' : '我准备好了', 'ready', { ready: !me.ready }, false, me.ready ? 'button-outline' : 'button-gold'));
     if (room.hostId === playerId) actions.append(button('开始牌局', 'start', {}, !canStart, me.ready && canStart ? 'button-gold' : 'button-outline'));
-    $('action-help').textContent = '初始 0 积分 · 积分可以为负，无需补充 · 开局每人投入底注 10';
+    $('action-help').textContent = `初始 0 积分 · 积分可以为负，无需补充 · 开局每人投入底注 ${number(room.ante)}`;
   } else {
-    $('action-description').textContent = myTurn ? '轮到你了，从容出手。' : me.folded ? '你已退出本局，稍等朋友们完成牌局。' : !me.inHand ? '本局正在进行，下一局一起加入。' : `等待 ${playerName(room.turnId)} 出手，你可以先看牌。`;
+    $('action-description').textContent = myTurn ? '轮到你了，从容出手。' : me.folded ? '可以继续观看和聊天，结算后准备下一局。' : !me.inHand ? '本局正在进行，下一局一起加入。' : `等待 ${playerName(room.turnId)} 出手，你可以先看牌。`;
     const canAct = myTurn && me.inHand && !me.folded;
     actions.append(button(me.looked ? '已看牌' : '看牌', 'look', {}, !me.inHand || me.folded || me.looked));
     actions.append(button('跟注', 'call', {}, !canAct || room.costs.canCall === false, 'button-gold', `${number(room.costs.call)} 积分`));
@@ -524,6 +610,7 @@ function renderActions() {
     $('action-help').textContent = `当前单注 ${number(room.baseBet)} · ${me.looked ? '你已看牌，跟注为双倍单注' : '未看牌按单注跟注'} · 超时自动弃牌`;
   }
   updateDisabled();
+  updateDockHeight();
 }
 
 function render(animate = false, previousRoom = null) {
@@ -539,6 +626,7 @@ function render(animate = false, previousRoom = null) {
     chatNodes.clear();
     chatRoomId = null;
     unreadChats = 0;
+    clearSeatBubbles();
     clearTimeout(chatPendingTimer);
     chatPending = null;
     ['my-cards', 'seats', 'activity-log', 'comparison-records', 'chat-messages'].forEach(id => $(id).replaceChildren());
@@ -558,6 +646,7 @@ function render(animate = false, previousRoom = null) {
   $('host-manage-button').hidden = room.hostId !== playerId;
   $('host-manage-button').dataset.unavailable = String(room.players.length < 2);
   $('room-id').textContent = room.id;
+  $('table-ante').textContent = `${number(room.ante)} 积分`;
   $('phase-label').textContent = { waiting: '等待开局', betting: '牌局进行中', showdown: '本局已结算' }[room.status] || '好友房';
   $('round-label').textContent = room.status === 'betting' ? `第 ${room.handNumber} 局 · ${room.round} / ${room.maxRounds} 轮` : room.handNumber ? `已完成 ${room.handNumber} 局` : `${room.players.length} / 6 人入座`;
   $('pot').textContent = number(room.pot);
@@ -574,9 +663,12 @@ function render(animate = false, previousRoom = null) {
   $('my-cards').replaceChildren(...Array.from({ length: 3 }, (_, index) => makeCard(room.self?.cards?.[index], !me?.inHand && !room.self?.cards)));
   const logs = [...(room.logs || [])].reverse().slice(0, 18);
   $('activity-log').replaceChildren(...(logs.length ? logs.map((log) => element('li', '', log.text)) : [element('li', '', '新牌桌已就绪，邀请朋友加入吧。')]));
+  refreshCompareChoices();
   renderActions();
   updateCountdown();
-  if ($('action-dialog').open && dialogContext && (dialogContext.roomId !== room.id || dialogContext.handNumber !== room.handNumber || dialogContext.turnId !== room.turnId || room.status !== 'betting')) {
+  const compareTarget = dialogContext?.targetId ? room.players.find(player => player.id === dialogContext.targetId && player.inHand && !player.folded) : null;
+  const comparisonChanged = dialogContext?.targetId && (!compareTarget || comparisonVisibility(compareTarget).key !== dialogContext.visibilityKey);
+  if ($('action-dialog').open && dialogContext && (dialogContext.roomId !== room.id || dialogContext.handNumber !== room.handNumber || dialogContext.turnId !== room.turnId || room.status !== 'betting' || comparisonChanged)) {
     $('action-dialog').close();
     dialogContext = null;
   } else if (lastRenderPhase !== room.status && $('action-dialog').open) $('action-dialog').close();
@@ -681,15 +773,21 @@ function showRaise() {
 
 function showCompare() {
   if (!room) return;
-  const activeCount = room.players.filter(player => player.inHand && !player.folded).length;
-  const disclosure = !myPlayer().looked && activeCount > 2 ? '当前为多人闷牌比牌：只有对方能查看双方手牌，你保持闷牌，只看到胜负。' : !myPlayer().looked ? '场上仅剩两人：本次向你们双方亮出手牌，已出局的其他人看不到。' : '你已看牌：本次仅向比牌双方展示手牌，其他人看不到。';
-  openDialog('选择一位朋友比牌', `本次花费 ${number(room.costs.compare)} 积分。相同大小时，你作为发起方判负。${disclosure}`);
+  openDialog('选择一位朋友比牌', `本次花费 ${number(room.costs.compare)} 积分。相同大小时，发起方判负。每位朋友下方会说明谁能看到手牌，选择后再次确认。`);
   dialogContext = { roomId: room.id, handNumber: room.handNumber, turnId: room.turnId };
   const list = element('div', 'choice-list');
   room.players.filter((player) => player.id !== playerId && player.inHand && !player.folded).forEach((player) => {
+    const visibility = comparisonVisibility(player);
     const node = button(player.name, () => {
-      confirmAction(`和 ${player.name} 比牌？`, `投入 ${number(room.costs.compare)} 积分，败方退出本局；牌型完全相同时你判负。${disclosure}`, 'compare', { targetId: player.id });
-    }, {}, false, 'button-outline', player.looked ? '已看牌' : '未看牌');
+      const target = room.players.find(candidate => candidate.id === player.id && candidate.inHand && !candidate.folded);
+      if (!target) { $('action-dialog').close(); notify('对方已退出本局，请重新选择。'); return; }
+      const currentVisibility = comparisonVisibility(target);
+      confirmAction(`和 ${target.name} 比牌？`, `投入 ${number(room.costs.compare)} 积分，败方退出本局；牌型完全相同时你判负。${currentVisibility.text}`, 'compare', { targetId: target.id });
+      dialogContext.targetId = target.id;
+      dialogContext.visibilityKey = currentVisibility.key;
+    }, {}, false, 'button-outline', `${player.looked ? '对方已看' : '对方未看'} · ${visibility.label}`);
+    node.title = visibility.text;
+    node.dataset.compareTarget = player.id;
     list.append(node);
   });
   $('action-dialog-body').append(list);
@@ -797,5 +895,9 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 setInterval(() => { updateCountdown(); updateShowdownCountdown(); }, 250);
+if ('ResizeObserver' in window) {
+  new ResizeObserver(updateDockHeight).observe(document.querySelector('.action-panel'));
+}
+window.addEventListener('resize', updateDockHeight);
 updateDisabled();
 connect();

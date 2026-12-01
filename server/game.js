@@ -11,7 +11,7 @@ function insist(condition, message) {
 
 /** Synchronous state machine: a WebSocket handler must never await inside an action. */
 export class GameRoom {
-  constructor({ id, ante = 10, turnMs = 30000, maxRounds = 20, revealMs = 5000, now = () => Date.now(), deckFactory = shuffleDeck }) {
+  constructor({ id, ante = 1, turnMs = 30000, maxRounds = 20, revealMs = 5000, now = () => Date.now(), deckFactory = shuffleDeck }) {
     insist(typeof id === 'string' && id.length > 0, '房间编号无效');
     insist(Number.isInteger(ante) && ante >= 1 && ante <= 100, '底注无效');
     insist(Number.isInteger(turnMs) && turnMs > 0 && turnMs <= 300000, '操作时限无效');
@@ -251,23 +251,29 @@ export class GameRoom {
     } else {
       const target = this.players.find(p => p.id === action.targetId);
       insist(target && target.id !== id && target.inHand && !target.folded, '请选择仍在本局中的其他玩家');
-      const revealToInitiator = player.looked || this.activePlayers().length === 2;
+      const seenParticipants = [player, target].filter(participant => participant.looked);
+      // Seen players alone receive a private receipt. With two blind players,
+      // a multiway compare reveals to its target; a heads-up compare reveals to
+      // neither player privately and leaves the ordinary end-of-hand reveal intact.
+      const recipientIds = seenParticipants.length
+        ? seenParticipants.map(participant => participant.id)
+        : this.activePlayers().length > 2 ? [target.id] : [];
       this.pay(player, 2 * this.cost(player));
       // Equal ranks eliminate the initiator; suit has no tie-breaking priority.
       const loser = compareHands(player.cards, target.cards) > 0 ? target : player;
       const winner = loser === player ? target : player;
-      // Charge the original blind/seen fee first. In a multiway blind compare,
-      // only the target sees both hands; the initiator remains genuinely blind.
-      if (revealToInitiator) player.looked = true;
-      target.looked = true;
+      // Charge the original fee before changing any seen status. A blind player
+      // stays blind unless they actually receive the comparison receipt.
+      if (recipientIds.includes(player.id)) player.looked = true;
+      if (recipientIds.includes(target.id)) target.looked = true;
       loser.folded = true;
       const entry = this.log(`${player.name} 与 ${target.name} 比牌，${loser.name} 出局`, 'compare');
-      this.comparisons.push({
+      if (recipientIds.length) this.comparisons.push({
         id: entry.id,
         initiatorId: player.id,
         targetId: target.id,
         winnerId: winner.id,
-        recipientIds: revealToInitiator ? [player.id, target.id] : [target.id],
+        recipientIds,
         players: [player, target].map(participant => ({
           id: participant.id,
           name: participant.name,

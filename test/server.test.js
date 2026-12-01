@@ -63,6 +63,18 @@ async function startPair(t, options) {
   return { ...setupResult, a, b, roomId };
 }
 
+async function startTrio(t) {
+  const { connect } = await setup(t);
+  const [a, b, c] = await Promise.all([connect(), connect(), connect()]);
+  await a.command('create', { name: '房主' });
+  const roomId = a.room.id;
+  await b.command('join', { name: '对手', roomId });
+  await c.command('join', { name: '第三人', roomId });
+  for (const client of [a, b, c]) await client.command('ready', { ready: true });
+  await a.command('start');
+  return { a, b, c, connect };
+}
+
 test('HTTP health, security headers and path restrictions', async t => {
   const { url } = await setup(t);
   const health = await fetch(`${url}/healthz`);
@@ -78,7 +90,9 @@ test('real WebSocket game keeps hands private, validates turns, deduplicates act
   const { a, b } = await startPair(t);
   assert.equal(a.room.self.cards, null);
   assert.equal(b.room.self.cards, null);
-  assert.equal(a.room.pot, 20);
+  assert.equal(a.room.ante, 1);
+  assert.equal(a.room.baseBet, 1);
+  assert.equal(a.room.pot, 2);
   assert.equal((await a.command('look')).type, 'ack');
   assert.equal(a.room.self.cards.length, 3);
   assert.equal(a.room.players.some(p => 'cards' in p), false);
@@ -104,25 +118,25 @@ test('zero starting points allow negative wagers and another hand without a refi
   const hostId = a.welcome.playerId;
   const guestId = b.welcome.playerId;
   const scores = room => Object.fromEntries(room.players.map(p => [p.id, p.chips]));
-  assert.deepEqual(scores(a.room), { [hostId]: -10, [guestId]: -10 });
+  assert.deepEqual(scores(a.room), { [hostId]: -1, [guestId]: -1 });
   assert.equal((await a.command('raise', { amount: 1501 })).type, 'ack');
-  assert.equal(scores(a.room)[hostId], -1511);
+  assert.equal(scores(a.room)[hostId], -1502);
   assert.equal((await b.command('look')).type, 'ack');
   assert.equal((await b.command('call')).type, 'ack');
-  assert.equal(scores(b.room)[guestId], -3012);
+  assert.equal(scores(b.room)[guestId], -3003);
   assert.equal((await a.command('compare', { targetId: guestId })).type, 'ack');
   assert.equal(a.room.status, 'showdown');
   const winner = a.room.result.winnerIds[0];
   const settled = scores(a.room);
-  assert.equal(a.room.result.totalPot, 7525);
-  assert.equal(settled[hostId], -4513 + (winner === hostId ? 7525 : 0));
-  assert.equal(settled[guestId], -3012 + (winner === guestId ? 7525 : 0));
+  assert.equal(a.room.result.totalPot, 7507);
+  assert.equal(settled[hostId], -4504 + (winner === hostId ? 7507 : 0));
+  assert.equal(settled[guestId], -3003 + (winner === guestId ? 7507 : 0));
   assert.equal((await a.command('refill')).type, 'error');
   assert.deepEqual(scores(a.room), settled);
   assert.equal((await a.command('ready', { ready: true })).type, 'ack');
   assert.equal((await b.command('ready', { ready: true })).type, 'ack');
   assert.equal((await a.command('start')).type, 'ack');
-  assert.deepEqual(scores(a.room), { [hostId]: settled[hostId] - 10, [guestId]: settled[guestId] - 10 });
+  assert.deepEqual(scores(a.room), { [hostId]: settled[hostId] - 1, [guestId]: settled[guestId] - 1 });
 });
 
 test('session resumes same seat and private hand; replacing connection cannot disconnect the replacement', async t => {
@@ -177,16 +191,10 @@ test('host can remove an active seat; same session stays out on reconnect', asyn
   assert.equal(b.messages.slice(from).some(m => m.type === 'state' && m.room.status === 'showdown'), false);
 });
 
-test('private comparison reaches exactly the two players and survives reconnect only for them', async t => {
-  const { connect } = await setup(t);
-  const [host, peer, third] = await Promise.all([connect(), connect(), connect()]);
-  await host.command('create', { name: '房主' });
-  const roomId = host.room.id;
-  await peer.command('join', { name: '比牌方', roomId });
-  await third.command('join', { name: '第三人', roomId });
-  for (const client of [host, peer, third]) await client.command('ready', { ready: true });
-  await host.command('start');
+test('when both players have looked, comparison reaches only those two and survives reconnect', async t => {
+  const { a: host, b: peer, c: third, connect } = await startTrio(t);
   await host.command('look');
+  await peer.command('look');
   const from = third.messages.length;
   assert.equal((await host.command('compare', { targetId: peer.welcome.playerId })).type, 'ack');
   const snapshot = await third.wait(m => m.type === 'state' && m.room.lastAction?.type === 'compare', from);
@@ -204,36 +212,53 @@ test('private comparison reaches exactly the two players and survives reconnect 
   }
 });
 
-test('blind compare shows only the target at a three-player table, then reveals both at the final two', async t => {
-  const { connect } = await setup(t);
-  const [a, b, c] = await Promise.all([connect(), connect(), connect()]);
-  await a.command('create', { name: '房主' });
-  await b.command('join', { name: '对手', roomId: a.room.id });
-  await c.command('join', { name: '第三人', roomId: a.room.id });
-  for (const client of [a, b, c]) await client.command('ready', { ready: true });
-  await a.command('start');
-  await a.command('compare', { targetId: b.welcome.playerId });
+for (const initiatorLooked of [true, false]) {
+  test(`mixed comparison grants only the looked ${initiatorLooked ? 'initiator' : 'target'} access and leaves the blind player blind`, async t => {
+    const { a, b, c, connect } = await startTrio(t);
+    const [looked, blind] = initiatorLooked ? [a, b] : [b, a];
+    await looked.command('look');
+    assert.equal((await a.command('compare', { targetId: b.welcome.playerId })).type, 'ack');
+    const afterCompare = client => client.wait(m => m.type === 'state' && m.room.lastAction?.type === 'compare');
+    const [{ room: visible }, { room: hidden }, { room: bystander }] = await Promise.all([looked, blind, c].map(afterCompare));
+    assert.equal(visible.self.comparisons.length, 1);
+    assert.equal(visible.self.comparisons[0].players.find(p => p.id === blind.welcome.playerId).cards.length, 3);
+    assert.deepEqual(hidden.self.comparisons, []);
+    assert.equal(hidden.self.cards, null);
+    assert.equal(hidden.players.find(p => p.id === blind.welcome.playerId).looked, false);
+    assert.equal(JSON.stringify(hidden).includes('"rank"'), false);
+    assert.equal(JSON.stringify(bystander).includes('"rank"'), false);
+    const resumed = await connect(blind.welcome.token);
+    const { room: restored } = await resumed.wait(m => m.type === 'state');
+    assert.deepEqual(restored.self.comparisons, []);
+    assert.equal(restored.self.cards, null);
+  });
+}
+
+test('two blind players at a three-player table reveal only to the target', async t => {
+  const { a, b, c } = await startTrio(t);
+  assert.equal((await a.command('compare', { targetId: b.welcome.playerId })).type, 'ack');
   assert.deepEqual(a.room.self.comparisons, []);
   assert.equal(a.room.self.cards, null);
   assert.deepEqual((await c.wait(m => m.type === 'state' && m.room.lastAction?.type === 'compare')).room.self.comparisons, []);
   const first = (await b.wait(m => m.type === 'state' && m.room.self.comparisons?.length === 1)).room.self.comparisons[0];
   assert.equal(first.players.length, 2);
+});
 
-  const target = first.winnerId === a.welcome.playerId ? a : b;
-  const folded = target === a ? b : a;
-  if (target === b) await b.command('call');
-  await c.wait(m => m.type === 'state' && m.room.turnId === c.welcome.playerId);
-  const from = folded.messages.length;
-  assert.equal((await c.command('compare', { targetId: target.welcome.playerId })).type, 'ack');
-  assert.equal(c.room.status, 'showdown');
-  assert.equal(c.room.self.comparisons.length, 1);
-  const second = c.room.self.comparisons[0];
-  assert(second.players.every(p => p.cards.length === 3));
-  const targetState = await target.wait(m => m.type === 'state' && m.room.status === 'showdown');
-  assert.deepEqual(targetState.room.self.comparisons.at(-1), second);
-  const foldedState = await folded.wait(m => m.type === 'state' && m.room.status === 'showdown', from);
-  assert(!foldedState.room.self.comparisons.some(record => record.id === second.id));
-  assert.equal(foldedState.room.reveal.players.length, 3);
+test('two survivors keep playing blind; an explicit blind comparison preserves the separate settlement reveal', async t => {
+  const { a, b, c } = await startTrio(t);
+  assert.equal((await a.command('fold')).type, 'ack');
+  const continued = await b.wait(m => m.type === 'state' && m.room.lastAction?.type === 'fold');
+  assert.equal(continued.room.status, 'betting');
+  assert.equal(continued.room.reveal, null);
+  assert.equal(continued.room.self.cards, null);
+  assert.equal((await b.command('call')).type, 'ack');
+  assert.equal((await c.command('compare', { targetId: b.welcome.playerId })).type, 'ack');
+  for (const client of [a, b, c]) {
+    const { room } = await client.wait(m => m.type === 'state' && m.room.status === 'showdown');
+    assert.deepEqual(room.self.comparisons, []);
+    assert(room.players.every(p => !p.looked));
+    assert.equal(room.reveal.players.length, 3);
+  }
 });
 
 test('all dealt cards are revealed briefly to existing players and then cleared before the next deal', async t => {
@@ -318,7 +343,7 @@ test('room cap rejects creation without stranding the session; host can leave du
   await b.wait(m => m.type === 'state' && m.room.status === 'showdown', from);
   assert.equal(b.room.hostId, b.welcome.playerId);
   assert.equal(b.room.players.length, 1);
-  assert.equal(b.room.players[0].chips, 10);
+  assert.equal(b.room.players[0].chips, 1);
 });
 
 test('origin policy rejects cross-site browser connection', async t => {
