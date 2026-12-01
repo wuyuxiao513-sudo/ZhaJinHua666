@@ -119,6 +119,8 @@ test('turn deadline settles through automatic folding and grace expiry clears a 
   const { a, b, app, roomId, connect } = await startPair(t, { turnMs: 100, reconnectGraceMs: 100 });
   await a.wait(m => m.type === 'state' && m.room.status === 'showdown');
   assert.equal(a.room.players.reduce((sum, p) => sum + p.chips, 0), 2000);
+  assert.equal(a.room.lastAction.type, 'timeout');
+  assert.match(a.room.lastAction.text, /超时.*弃牌/);
   const from = a.messages.length;
   b.ws.close();
   await once(b.ws, 'close');
@@ -128,6 +130,149 @@ test('turn deadline settles through automatic folding and grace expiry clears a 
   assert.notEqual(fresh.welcome.playerId, b.welcome.playerId);
   assert.equal(fresh.welcome.roomId, null);
   assert.equal((await fresh.command('join', { roomId, name: '回来了' })).type, 'ack');
+});
+
+test('host can remove an active seat; same session stays out on reconnect', async t => {
+  const { a, b, connect, roomId } = await startPair(t);
+  assert.equal((await b.command('kick', { targetId: a.welcome.playerId })).type, 'error');
+  assert.equal((await a.command('kick', { targetId: a.welcome.playerId })).type, 'error');
+  const from = b.messages.length;
+  assert.equal((await a.command('kick', { targetId: b.welcome.playerId })).type, 'ack');
+  assert.match((await b.wait(m => m.type === 'kicked', from)).message, /移出/);
+  assert.equal(a.room.players.length, 1);
+  assert.equal(a.room.status, 'showdown');
+  assert.equal(a.room.lastAction.type, 'kick');
+  assert.equal((await b.command('chat', { text: '已经不在房间' })).type, 'error');
+  const resumed = await connect(b.welcome.token);
+  assert.equal(resumed.welcome.roomId, null);
+  assert.match((await resumed.command('join', { roomId, name: '换个昵称' }, 'after-kick-rejoin')).message, /移出/);
+  assert.equal(b.messages.slice(from).some(m => m.type === 'state' && m.room.status === 'showdown'), false);
+});
+
+test('private comparison reaches exactly the two players and survives reconnect only for them', async t => {
+  const { connect } = await setup(t);
+  const [host, peer, third] = await Promise.all([connect(), connect(), connect()]);
+  await host.command('create', { name: '房主' });
+  const roomId = host.room.id;
+  await peer.command('join', { name: '比牌方', roomId });
+  await third.command('join', { name: '第三人', roomId });
+  for (const client of [host, peer, third]) await client.command('ready', { ready: true });
+  await host.command('start');
+  await host.command('look');
+  const from = third.messages.length;
+  assert.equal((await host.command('compare', { targetId: peer.welcome.playerId })).type, 'ack');
+  const snapshot = await third.wait(m => m.type === 'state' && m.room.lastAction?.type === 'compare', from);
+  assert.deepEqual(snapshot.room.self.comparisons, []);
+  assert.equal(JSON.stringify(snapshot.room).includes('"rank"'), false);
+  const compared = host.room.self.comparisons[0];
+  assert.equal(compared.players.length, 2);
+  assert(compared.players.every(player => player.cards.length === 3));
+  const peerReveal = await peer.wait(m => m.type === 'state' && m.room.self.comparisons?.length > 0);
+  assert.deepEqual(peerReveal.room.self.comparisons[0], compared);
+  for (const [prior, count] of [[peer, 1], [third, 0]]) {
+    const reconnected = await connect(prior.welcome.token);
+    const restored = await reconnected.wait(m => m.type === 'state');
+    assert.equal(restored.room.self.comparisons.length, count);
+  }
+});
+
+test('blind compare shows only the target at a three-player table, then reveals both at the final two', async t => {
+  const { connect } = await setup(t);
+  const [a, b, c] = await Promise.all([connect(), connect(), connect()]);
+  await a.command('create', { name: '房主' });
+  await b.command('join', { name: '对手', roomId: a.room.id });
+  await c.command('join', { name: '第三人', roomId: a.room.id });
+  for (const client of [a, b, c]) await client.command('ready', { ready: true });
+  await a.command('start');
+  await a.command('compare', { targetId: b.welcome.playerId });
+  assert.deepEqual(a.room.self.comparisons, []);
+  assert.equal(a.room.self.cards, null);
+  assert.deepEqual((await c.wait(m => m.type === 'state' && m.room.lastAction?.type === 'compare')).room.self.comparisons, []);
+  const first = (await b.wait(m => m.type === 'state' && m.room.self.comparisons?.length === 1)).room.self.comparisons[0];
+  assert.equal(first.players.length, 2);
+
+  const target = first.winnerId === a.welcome.playerId ? a : b;
+  const folded = target === a ? b : a;
+  if (target === b) await b.command('call');
+  await c.wait(m => m.type === 'state' && m.room.turnId === c.welcome.playerId);
+  const from = folded.messages.length;
+  assert.equal((await c.command('compare', { targetId: target.welcome.playerId })).type, 'ack');
+  assert.equal(c.room.status, 'showdown');
+  assert.equal(c.room.self.comparisons.length, 1);
+  const second = c.room.self.comparisons[0];
+  assert(second.players.every(p => p.cards.length === 3));
+  const targetState = await target.wait(m => m.type === 'state' && m.room.status === 'showdown');
+  assert.deepEqual(targetState.room.self.comparisons.at(-1), second);
+  const foldedState = await folded.wait(m => m.type === 'state' && m.room.status === 'showdown', from);
+  assert(!foldedState.room.self.comparisons.some(record => record.id === second.id));
+  assert.equal(foldedState.room.reveal.players.length, 3);
+});
+
+test('all dealt cards are revealed briefly to existing players and then cleared before the next deal', async t => {
+  const { a, b, connect, roomId } = await startPair(t, { revealMs: 700 });
+  const from = b.messages.length;
+  assert.equal((await a.command('fold')).type, 'ack');
+  const { room } = await b.wait(m => m.type === 'state' && m.room.status === 'showdown', from);
+  const oldCards = room.reveal.players.flatMap(p => p.cards.map(card => `${card.rank}${card.suit}`));
+  assert.equal(oldCards.length, 6);
+  assert.equal(new Set(oldCards).size, 6);
+  assert.equal(room.reveal.endsAt, room.revealEndsAt);
+  assert(room.revealEndsAt > Date.now());
+
+  const newcomer = await connect();
+  assert.equal((await newcomer.command('join', { name: '新玩家', roomId })).type, 'ack');
+  assert.equal(newcomer.room.reveal, null);
+  assert.equal(newcomer.room.revealEndsAt, room.revealEndsAt);
+  for (const client of [a, b, newcomer]) await client.command('ready', { ready: true });
+  assert.equal((await a.command('start')).type, 'error');
+  const cleared = await a.wait(m => m.type === 'state' && m.room.status === 'showdown' && m.room.revealEndsAt === null);
+  assert.equal(cleared.room.reveal, null);
+  assert.equal((await a.command('start')).type, 'ack');
+  assert.equal(a.room.handNumber, 2);
+  for (const client of [a, b, newcomer]) {
+    assert.equal((await client.command('look')).type, 'ack');
+    assert(client.room.self.cards.every(card => !oldCards.includes(`${card.rank}${card.suit}`)));
+  }
+});
+
+test('room chat is scoped, attributed, deduplicated, rate limited and restored', async t => {
+  const { connect } = await setup(t);
+  const [host, friend, outsider] = await Promise.all([connect(), connect(), connect()]);
+  await host.command('create', { name: '房主' });
+  const roomId = host.room.id;
+  await friend.command('join', { name: '朋友', roomId });
+  await outsider.command('create', { name: '另一桌' });
+  assert.equal((await host.command('chat', { text: '  ' })).type, 'error');
+  assert.equal((await host.command('chat', { text: '嗯'.repeat(201) })).type, 'error');
+  assert.equal((await host.command('chat', { text: '你好\u202e' })).type, 'error');
+  const text = '<b>你好！</b>';
+  assert.equal((await host.command('chat', { text, name: '冒名' }, 'one-chat')).type, 'ack');
+  const incoming = await friend.wait(m => m.type === 'chat');
+  assert.equal(incoming.roomId, roomId);
+  assert.deepEqual(incoming.message, {
+    id: 1, playerId: host.welcome.playerId, name: '房主', text, at: incoming.message.at,
+  });
+  assert.equal((await host.command('chat', { text }, 'one-chat')).type, 'ack');
+  assert.match((await host.command('chat', { text: '下一条' })).message, /太快/);
+  assert.equal(outsider.messages.some(m => m.type === 'chat'), false);
+  assert.deepEqual(outsider.room.chat, []);
+  const resumed = await connect(friend.welcome.token);
+  const snapshot = await resumed.wait(m => m.type === 'state');
+  assert.deepEqual(snapshot.room.chat, [incoming.message]);
+});
+
+test('chat history snapshots keep the latest 50 messages in order', async t => {
+  const { connect } = await setup(t, { chatIntervalMs: 0 });
+  const [a, b] = await Promise.all([connect(), connect()]);
+  await a.command('create', { name: '房主' });
+  await b.command('join', { name: '客人', roomId: a.room.id });
+  for (let i = 1; i <= 52; i++) {
+    assert.equal((await (i % 2 ? a : b).command('chat', { text: `消息 ${i}` })).type, 'ack');
+  }
+  await a.command('ready', { ready: true });
+  assert.equal(a.room.chat.length, 50);
+  assert.equal(a.room.chat[0].id, 3);
+  assert.equal(a.room.chat[49].id, 52);
 });
 
 test('room cap rejects creation without stranding the session; host can leave during a hand', async t => {

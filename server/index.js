@@ -8,6 +8,16 @@ import { GameRoom } from './game.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const actions = new Set(['ready', 'start', 'look', 'call', 'raise', 'fold', 'compare', 'refill']);
+const MAX_CHAT_HISTORY = 50;
+
+function cleanChat(value) {
+  if (typeof value !== 'string') throw new Error('请输入聊天内容');
+  const text = value.replace(/[\r\n\t\u2028\u2029]+/g, ' ').trim();
+  if (!text || [...text].length > 200 || /[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(text)) {
+    throw new Error('消息须为 1–200 个可见字符');
+  }
+  return text;
+}
 
 function integer(value, fallback, min, max, name) {
   if (value === undefined || value === '') return fallback;
@@ -35,6 +45,7 @@ export function readConfig(env = process.env) {
 
 export function createApp(overrides = {}) {
   const config = { ...readConfig(), ...overrides };
+  const chatIntervalMs = overrides.chatIntervalMs ?? 1000;
   const rooms = new Map();
   const sessions = new Map();
   const assetRoot = existsSync(resolve(root, 'dist/index.html')) ? resolve(root, 'dist') : resolve(root, 'public');
@@ -94,10 +105,45 @@ export function createApp(overrides = {}) {
     if (ws.bufferedAmount > 1024 * 1024) { ws.terminate(); return; }
     ws.send(JSON.stringify(data));
   };
-  function broadcast(entry) {
+  function sendToRoom(entry, messageFor) {
     for (const session of sessions.values()) {
-      if (session.roomId === entry.game.id) send(session.ws, { type: 'state', room: entry.game.viewFor(session.id), serverTime: Date.now() });
+      if (session.roomId === entry.game.id && session.ws?.readyState === WebSocket.OPEN) {
+        send(session.ws, messageFor(session));
+      }
     }
+  }
+  function broadcast(entry) {
+    const serverTime = Date.now();
+    sendToRoom(entry, session => ({
+      type: 'state',
+      room: { ...entry.game.viewFor(session.id), chat: entry.chat },
+      serverTime,
+    }));
+  }
+  function kick(entry, host, targetId, now) {
+    entry.game.kick(host.id, targetId, now);
+    for (const target of sessions.values()) {
+      if (target.id !== targetId || target.roomId !== entry.game.id) continue;
+      target.roomId = null;
+      target.kickedFrom.add(entry);
+      const notice = { type: 'kicked', message: '你已被房主移出房间' };
+      if (target.ws?.readyState === WebSocket.OPEN) send(target.ws, notice);
+      else target.kickNotice = notice;
+      break;
+    }
+    entry.updatedAt = now;
+    broadcast(entry);
+  }
+  function chat(entry, session, value, now) {
+    const text = cleanChat(value);
+    if (now - (session.lastChatAt ?? -Infinity) < chatIntervalMs) throw new Error('消息发得太快，请稍等一秒');
+    const player = entry.game.player(session.id);
+    session.lastChatAt = now;
+    const message = { id: ++entry.chatSequence, playerId: player.id, name: player.name, text, at: now };
+    entry.chat.push(message);
+    if (entry.chat.length > MAX_CHAT_HISTORY) entry.chat.shift();
+    entry.updatedAt = now;
+    sendToRoom(entry, () => ({ type: 'chat', roomId: entry.game.id, message }));
   }
   function leave(session) {
     const entry = rooms.get(session.roomId);
@@ -144,7 +190,10 @@ export function createApp(overrides = {}) {
         }
         if (!session) {
           if (sessions.size >= config.maxSessions) { ws.close(1013, '当前访问人数较多'); return; }
-          session = { token: randomBytes(32).toString('hex'), id: randomUUID(), roomId: null, ws: null, receipts: new Map() };
+          session = {
+            token: randomBytes(32).toString('hex'), id: randomUUID(), roomId: null, ws: null,
+            receipts: new Map(), kickedFrom: new WeakSet(),
+          };
           sessions.set(session.token, session);
         }
         if (session.ws && session.ws !== ws) {
@@ -157,6 +206,10 @@ export function createApp(overrides = {}) {
         if (!entry) session.roomId = null;
         send(ws, { type: 'welcome', token: session.token, playerId: session.id, roomId: session.roomId });
         if (entry) { entry.game.setConnected(session.id, true); broadcast(entry); }
+        else if (session.kickNotice) {
+          send(ws, session.kickNotice);
+          session.kickNotice = null;
+        }
         return;
       }
       const requestId = message.requestId;
@@ -175,13 +228,17 @@ export function createApp(overrides = {}) {
             if (rooms.size >= config.maxRooms) throw new Error('房间已满，请稍后再试');
             let id;
             do { id = String(randomInt(100000, 1000000)); } while (rooms.has(id));
-            entry = { game: new GameRoom({ id, turnMs: config.turnMs }), updatedAt: now };
+            entry = {
+              game: new GameRoom({ id, turnMs: config.turnMs, revealMs: config.revealMs }),
+              updatedAt: now, chat: [], chatSequence: 0,
+            };
             entry.game.addPlayer({ id: session.id, name, connected: true });
             rooms.set(id, entry);
           } else {
             if (typeof message.roomId !== 'string' || !/^\d{6}$/.test(message.roomId)) throw new Error('请输入 6 位房间号');
             entry = rooms.get(message.roomId);
             if (!entry) throw new Error('房间不存在或已过期');
+            if (session.kickedFrom.has(entry)) throw new Error('你已被房主移出，无法重新加入此房间');
             entry.game.addPlayer({ id: session.id, name, connected: true });
           }
           session.roomId = entry.game.id;
@@ -189,13 +246,16 @@ export function createApp(overrides = {}) {
           broadcast(entry);
         } else if (message.type === 'leave') {
           leave(session); send(ws, { type: 'left' });
-        } else if (actions.has(message.type)) {
+        } else if (actions.has(message.type) || message.type === 'kick' || message.type === 'chat') {
           const entry = rooms.get(session.roomId);
           if (!entry) throw new Error('请先创建或加入房间');
-          entry.game.tick(now);
-          try { entry.game.action(session.id, message, now); }
-          finally { broadcast(entry); }
-          entry.updatedAt = now;
+          if (message.type === 'chat') chat(entry, session, message.text, now);
+          else if (message.type === 'kick') kick(entry, session, message.targetId, now);
+          else {
+            try { entry.game.action(session.id, message, now); }
+            finally { broadcast(entry); }
+            entry.updatedAt = now;
+          }
         } else throw new Error('不支持的操作');
         reply = { type: 'ack', requestId };
       } catch (error) {
@@ -218,11 +278,8 @@ export function createApp(overrides = {}) {
   const maintenance = setInterval(() => {
     const now = Date.now();
     for (const entry of rooms.values()) {
-      const before = entry.game.turnDeadline;
-      const status = entry.game.status;
-      entry.game.tick(now);
-      if (before !== entry.game.turnDeadline || status !== entry.game.status) broadcast(entry);
-      if (entry.game.status !== 'betting' && now - entry.updatedAt > config.roomIdleMs) {
+      if (entry.game.tick(now)) broadcast(entry);
+      if (entry.game.status !== 'betting' && !entry.game.revealEndsAt && now - entry.updatedAt > config.roomIdleMs) {
         for (const session of sessions.values()) {
           if (session.roomId === entry.game.id) { session.roomId = null; send(session.ws, { type: 'left' }); send(session.ws, { type: 'error', message: '房间长时间未活动，已关闭' }); }
         }

@@ -1,7 +1,8 @@
 import { compareHands, handLabel, shuffleDeck, validateCards } from './ranking.js';
 
 const INITIAL_CHIPS = 1000;
-const RAISES = [10, 20, 50, 100];
+const RAISE_SUGGESTIONS = [20, 50, 100, 200, 500];
+const COMPARISON_LIMIT = 20;
 
 function insist(condition, message) {
   if (!condition) throw new Error(message);
@@ -9,15 +10,17 @@ function insist(condition, message) {
 
 /** Synchronous state machine: a WebSocket handler must never await inside an action. */
 export class GameRoom {
-  constructor({ id, ante = 10, turnMs = 30000, maxRounds = 20, now = () => Date.now(), deckFactory = shuffleDeck }) {
+  constructor({ id, ante = 10, turnMs = 30000, maxRounds = 20, revealMs = 5000, now = () => Date.now(), deckFactory = shuffleDeck }) {
     insist(typeof id === 'string' && id.length > 0, '房间编号无效');
     insist(Number.isInteger(ante) && ante >= 1 && ante <= 100, '底注无效');
     insist(Number.isInteger(turnMs) && turnMs > 0 && turnMs <= 300000, '操作时限无效');
     insist(Number.isInteger(maxRounds) && maxRounds >= 1 && maxRounds <= 100, '轮数无效');
+    insist(Number.isInteger(revealMs) && revealMs >= 0 && revealMs <= 60000, '亮牌时限无效');
     this.id = id;
     this.ante = ante;
     this.turnMs = turnMs;
     this.maxRounds = maxRounds;
+    this.revealMs = revealMs;
     this.now = now;
     this.deckFactory = deckFactory;
     this.players = [];
@@ -34,6 +37,14 @@ export class GameRoom {
     this.result = null;
     this.logs = [];
     this.logSequence = 0;
+    this.lastAction = null;
+    this.comparisons = [];
+    // Table-wide, including cards held by players who later leave the room.
+    this.lastDeal = new Set();
+    this.dealtHands = [];
+    this.reveal = null;
+    this.revealEndsAt = null;
+    this.revealAudience = new Set();
   }
 
   addPlayer({ id, name, connected = true }) {
@@ -70,24 +81,43 @@ export class GameRoom {
     return true;
   }
 
-  removePlayer(id, now = this.now()) {
+  removePlayer(id, now = this.now(), notice = null) {
     const player = this.player(id);
     const wasTurn = this.turnId === id;
     if (this.status === 'betting' && player.inHand && !player.folded) {
       player.folded = true;
-      this.log(`${player.name} 离开并弃牌`);
+      this.log(notice?.text ?? `${player.name} 离开并弃牌`, notice?.type ?? 'fold');
       this.afterAction(id, now, wasTurn);
     } else {
-      this.log(`${player.name} 离开了房间`);
+      this.log(notice?.text ?? `${player.name} 离开了房间`, notice?.type ?? 'leave');
     }
     this.players = this.players.filter(p => p.id !== id);
+    this.revealAudience.delete(id);
     this.selectHost();
     return true;
   }
 
-  log(text) {
-    this.logs.push({ id: ++this.logSequence, text });
+  kick(hostId, targetId, now = this.now()) {
+    const host = this.player(hostId);
+    insist(host.connected, '请重新连接后操作');
+    insist(hostId === this.hostId, '只有房主可以移出玩家');
+    insist(targetId !== hostId, '不能移出自己，请使用离开房间');
+    const target = this.player(targetId);
+    this.tick(now);
+    const active = this.status === 'betting' && target.inHand && !target.folded;
+    this.removePlayer(targetId, now, {
+      type: 'kick',
+      text: `房主 ${host.name} 将 ${target.name} 移出房间${active ? '，该玩家自动弃牌' : ''}`,
+    });
+    return target;
+  }
+
+  log(text, type = null) {
+    const entry = { id: ++this.logSequence, text };
+    this.logs.push(entry);
     if (this.logs.length > 60) this.logs.shift();
+    if (type) this.lastAction = { ...entry, type };
+    return entry;
   }
 
   activePlayers() {
@@ -100,6 +130,7 @@ export class GameRoom {
 
   pay(player, amount) {
     insist(Number.isSafeInteger(amount) && amount > 0 && player.chips >= amount, '筹码不足，请弃牌；本房间不支持部分下注');
+    insist(Number.isSafeInteger(player.bet + amount) && Number.isSafeInteger(this.pot + amount), '筹码数值超出安全范围');
     player.chips -= amount;
     player.bet += amount;
     this.pot += amount;
@@ -107,6 +138,7 @@ export class GameRoom {
 
   start(id, now) {
     insist(this.status !== 'betting', '本局尚未结束');
+    insist(this.revealEndsAt === null || now >= this.revealEndsAt, '正在亮牌，请等待亮牌倒计时结束');
     insist(id === this.hostId, '只有房主可以开始');
     const participants = this.players.filter(p => p.connected);
     insist(participants.length >= 2, '至少需要 2 位在线玩家');
@@ -116,6 +148,10 @@ export class GameRoom {
     const deck = this.deckFactory();
     insist(Array.isArray(deck) && deck.length >= participants.length * 3, '牌组不足');
     validateCards(deck, deck.length);
+    // Shuffle a fresh deck first, then exclude every card dealt in the previous
+    // hand. Only the immediately preceding deal is excluded, not all history.
+    const eligibleDeck = deck.filter(card => !this.lastDeal.has(`${card.rank}${card.suit}`));
+    insist(eligibleDeck.length >= participants.length * 3, '排除上一局牌后，可用牌组不足');
     for (const player of this.players) {
       player.cards = null;
       player.looked = false;
@@ -127,20 +163,31 @@ export class GameRoom {
     this.pot = 0;
     this.baseBet = this.ante;
     this.result = null;
+    this.comparisons = [];
+    this.reveal = null;
+    this.revealEndsAt = null;
+    this.revealAudience.clear();
     this.actionsTaken = 0;
     this.participantCount = participants.length;
     this.round = 1;
     this.handNumber++;
     participants.forEach((player, index) => {
-      player.cards = deck.slice(index * 3, index * 3 + 3).map(card => ({ ...card }));
+      player.cards = eligibleDeck.slice(index * 3, index * 3 + 3).map(card => ({ ...card }));
       player.inHand = true;
       this.pay(player, this.ante);
     });
+    this.lastDeal = new Set(participants.flatMap(player => player.cards.map(card => `${card.rank}${card.suit}`)));
+    this.dealtHands = participants.map(player => ({
+      id: player.id,
+      name: player.name,
+      cards: player.cards.map(card => ({ ...card })),
+      handLabel: handLabel(player.cards),
+    }));
     this.status = 'betting';
     // Rotate the opener each hand so one seat does not always act first.
     this.turnId = participants[(this.handNumber - 1) % participants.length].id;
     this.turnDeadline = now + this.turnMs;
-    this.log(`第 ${this.handNumber} 局开始，每人底注 ${this.ante}`);
+    this.log(`第 ${this.handNumber} 局开始，每人底注 ${this.ante}`, 'start');
   }
 
   action(id, action, now = this.now()) {
@@ -161,7 +208,7 @@ export class GameRoom {
       insist(player.chips < INITIAL_CHIPS, '筹码充足，无需补充');
       player.chips = INITIAL_CHIPS;
       player.ready = false;
-      this.log(`${player.name} 已补充娱乐筹码至 ${INITIAL_CHIPS}`);
+      this.log(`${player.name} 已补充娱乐筹码至 ${INITIAL_CHIPS}`, 'refill');
       return;
     }
     insist(['look', 'call', 'raise', 'fold', 'compare'].includes(action.type), '未知操作');
@@ -169,30 +216,50 @@ export class GameRoom {
     if (action.type === 'look') {
       insist(!player.looked, '你已经看过牌了');
       player.looked = true;
-      this.log(`${player.name} 看牌了`);
+      this.log(`${player.name} 看牌了`, 'look');
       return;
     }
     insist(this.turnId === id, '还没有轮到你');
     if (action.type === 'call') {
       const amount = this.cost(player);
       this.pay(player, amount);
-      this.log(`${player.name} ${player.looked ? '跟注' : '闷牌'} ${amount}`);
+      this.log(`${player.name} ${player.looked ? '跟注' : '闷牌'} ${amount}`, 'call');
     } else if (action.type === 'raise') {
-      insist(RAISES.includes(action.amount) && action.amount > this.baseBet, '加注须选择更高的有效底注');
+      insist(Number.isSafeInteger(action.amount) && action.amount > this.baseBet, '加注金额须为大于当前单注的安全整数');
       this.pay(player, this.cost(player, action.amount));
       this.baseBet = action.amount;
-      this.log(`${player.name} 加注，单注升至 ${this.baseBet}`);
+      this.log(`${player.name} 加注，单注升至 ${this.baseBet}`, 'raise');
     } else if (action.type === 'fold') {
       player.folded = true;
-      this.log(`${player.name} 弃牌了`);
+      this.log(`${player.name} 弃牌了`, 'fold');
     } else {
       const target = this.players.find(p => p.id === action.targetId);
       insist(target && target.id !== id && target.inHand && !target.folded, '请选择仍在本局中的其他玩家');
+      const revealToInitiator = player.looked || this.activePlayers().length === 2;
       this.pay(player, 2 * this.cost(player));
       // Equal ranks eliminate the initiator; suit has no tie-breaking priority.
       const loser = compareHands(player.cards, target.cards) > 0 ? target : player;
+      const winner = loser === player ? target : player;
+      // Charge the original blind/seen fee first. In a multiway blind compare,
+      // only the target sees both hands; the initiator remains genuinely blind.
+      if (revealToInitiator) player.looked = true;
+      target.looked = true;
       loser.folded = true;
-      this.log(`${player.name} 与 ${target.name} 比牌，${loser.name} 出局`);
+      const entry = this.log(`${player.name} 与 ${target.name} 比牌，${loser.name} 出局`, 'compare');
+      this.comparisons.push({
+        id: entry.id,
+        initiatorId: player.id,
+        targetId: target.id,
+        winnerId: winner.id,
+        recipientIds: revealToInitiator ? [player.id, target.id] : [target.id],
+        players: [player, target].map(participant => ({
+          id: participant.id,
+          name: participant.name,
+          cards: participant.cards.map(card => ({ ...card })),
+          handLabel: handLabel(participant.cards),
+        })),
+      });
+      if (this.comparisons.length > COMPARISON_LIMIT) this.comparisons.shift();
     }
     this.afterAction(id, now);
   }
@@ -200,7 +267,7 @@ export class GameRoom {
   afterAction(actorId, now, consumesTurn = true) {
     if (this.status !== 'betting') return;
     const survivors = this.activePlayers();
-    if (survivors.length === 1) return this.settle(survivors, '其余玩家已弃牌或比牌出局');
+    if (survivors.length === 1) return this.settle(survivors, '其余玩家已弃牌或比牌出局', now);
     insist(survivors.length >= 2, '对局状态异常');
     if (!consumesTurn) return;
     this.actionsTaken++;
@@ -211,7 +278,7 @@ export class GameRoom {
         if (comparison > 0) winners = [candidate];
         else if (comparison === 0) winners.push(candidate);
       }
-      return this.settle(winners, '达到轮数上限，系统自动比牌');
+      return this.settle(winners, '达到轮数上限，系统自动比牌', now);
     }
     this.round = Math.floor(this.actionsTaken / this.participantCount) + 1;
     const actorIndex = this.players.findIndex(p => p.id === actorId);
@@ -225,7 +292,7 @@ export class GameRoom {
     }
   }
 
-  settle(winners, reason) {
+  settle(winners, reason, now = this.now()) {
     if (this.status !== 'betting') return;
     const totalPot = this.pot;
     const share = Math.floor(totalPot / winners.length);
@@ -242,14 +309,29 @@ export class GameRoom {
     this.turnDeadline = null;
     this.players.forEach(player => { player.ready = false; });
     this.result = { winnerIds: winners.map(p => p.id), payouts, totalPot, reason };
-    this.log(`${winners.map(p => p.name).join('、')} ${winners.length > 1 ? '平分' : '赢得'}底池 ${totalPot}`);
+    if (this.revealMs > 0) {
+      this.revealEndsAt = now + this.revealMs;
+      this.revealAudience = new Set(this.players.map(player => player.id));
+      this.reveal = { endsAt: this.revealEndsAt, players: this.dealtHands };
+    }
+    // Keep the triggering compare/fold/timeout/kick prominent when it ends the
+    // hand; the result separately communicates the payout to all players.
+    const preserveAction = ['compare', 'fold', 'timeout', 'kick'].includes(this.lastAction?.type);
+    this.log(`${winners.map(p => p.name).join('、')} ${winners.length > 1 ? '平分' : '赢得'}底池 ${totalPot}`, preserveAction ? null : 'showdown');
   }
 
   tick(now = this.now()) {
-    if (this.status !== 'betting' || now < this.turnDeadline) return false;
+    let changed = false;
+    if (this.revealEndsAt !== null && now >= this.revealEndsAt) {
+      this.reveal = null;
+      this.revealEndsAt = null;
+      this.revealAudience.clear();
+      changed = true;
+    }
+    if (this.status !== 'betting' || now < this.turnDeadline) return changed;
     const actor = this.player(this.turnId);
     actor.folded = true;
-    this.log(`${actor.name} 操作超时，自动弃牌`);
+    this.log(`${actor.name} 操作超时，自动弃牌`, 'timeout');
     this.afterAction(actor.id, now);
     return true;
   }
@@ -257,6 +339,8 @@ export class GameRoom {
   viewFor(id) {
     const own = this.player(id);
     const visible = own.cards && (own.looked || this.status === 'showdown');
+    const revealVisible = this.reveal && this.revealAudience.has(id) && this.now() < this.revealEndsAt;
+    const maxRaise = Math.floor(own.chips / (own.looked ? 2 : 1));
     return {
       id: this.id,
       hostId: this.hostId,
@@ -271,12 +355,31 @@ export class GameRoom {
       turnDeadline: this.turnDeadline,
       handNumber: this.handNumber,
       logs: this.logs.map(entry => ({ ...entry })),
+      lastAction: this.lastAction ? { ...this.lastAction } : null,
+      revealEndsAt: this.revealEndsAt,
+      reveal: revealVisible ? {
+        endsAt: this.reveal.endsAt,
+        players: this.reveal.players.map(player => ({ ...player, cards: player.cards.map(card => ({ ...card })) })),
+      } : null,
       result: this.result ? { ...this.result, winnerIds: [...this.result.winnerIds], payouts: { ...this.result.payouts } } : null,
-      self: { id, cards: visible ? own.cards.map(card => ({ ...card })) : null, handLabel: visible ? handLabel(own.cards) : null },
+      self: {
+        id,
+        cards: visible ? own.cards.map(card => ({ ...card })) : null,
+        handLabel: visible ? handLabel(own.cards) : null,
+        comparisons: this.comparisons.filter(record => record.recipientIds.includes(id)).map(record => ({
+          id: record.id,
+          initiatorId: record.initiatorId,
+          targetId: record.targetId,
+          winnerId: record.winnerId,
+          players: record.players.map(participant => ({ ...participant, cards: participant.cards.map(card => ({ ...card })) })),
+        })),
+      },
       costs: {
         call: this.cost(own),
         compare: 2 * this.cost(own),
-        raises: RAISES.filter(amount => amount > this.baseBet).map(amount => ({ amount, cost: this.cost(own, amount) })),
+        minRaise: this.baseBet + 1,
+        maxRaise,
+        raises: RAISE_SUGGESTIONS.filter(amount => amount > this.baseBet && amount <= maxRaise).map(amount => ({ amount, cost: this.cost(own, amount) })),
       },
     };
   }
