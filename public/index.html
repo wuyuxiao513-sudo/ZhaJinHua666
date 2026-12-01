@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0a171b" />
+    <meta name="description" content="炸金花 666 · 和朋友一起开一桌。手机电脑均可玩的实时好友房，纯虚拟积分。" />
+    <title>炸金花 666 · 好友牌局</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳转至游戏</a>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="炸金花 666 首页"><span class="brand-mark" aria-hidden="true">♠</span><span>炸金花 <b>666</b><small>和朋友，一起开一桌</small></span></a>
+      <div class="header-tools"><span id="connection" class="connection" role="status">正在连接</span><button id="rules-button" class="button button-quiet">玩法规则</button></div>
+    </header>
+    <main id="main">
+      <section id="lobby" class="lobby" aria-labelledby="hero-title">
+        <div class="hero">
+          <p class="eyebrow"><span></span> 好友专属 · 实时联机</p>
+          <h1 id="hero-title">好牌，好朋友。<br /><em>这一局，等你入座。</em></h1>
+          <p class="hero-description">熟悉的三张牌，轻松的老朋友。<br />创建一间房，发出邀请，随时随地开一桌。</p>
+          <div class="hero-art" aria-hidden="true">
+            <div class="felt-ring"></div>
+            <div class="hero-card hero-card-one"><span>Q<small>♠</small></span><b>♠</b><span class="card-bottom">Q<small>♠</small></span></div>
+            <div class="hero-card hero-card-two"><span>K<small>♠</small></span><b>♠</b><span class="card-bottom">K<small>♠</small></span></div>
+            <div class="hero-card hero-card-three"><span>A<small>♠</small></span><b>♠</b><span class="card-bottom">A<small>♠</small></span></div>
+            <span class="art-chip chip-one">10</span><span class="art-chip chip-two">50</span><span class="art-spark">✦</span>
+          </div>
+          <div class="hero-features"><span><b>2—6 人</b>好友围坐</span><span><b>即时同步</b>随时出手</span><span><b>手机 / 电脑</b>打开就玩</span></div>
+        </div>
+        <div class="entry-panel">
+          <div class="panel-heading"><span class="eyebrow">YOUR NEXT HAND</span><h2>入座，开始好时光</h2><p>取个昵称，让朋友认出你。</p></div>
+          <label class="field-label" for="nickname">你的昵称</label>
+          <input id="nickname" autocomplete="nickname" maxlength="12" placeholder="例如：今晚有好牌" required />
+          <form id="create-form"><button type="submit" class="button button-gold button-wide" data-command>创建好友房 <span aria-hidden="true">＋</span></button><p class="field-hint">每人 1,000 初始积分 · 底注 10</p></form>
+          <div class="divider"><span>已有朋友开房？</span></div>
+          <form id="join-form"><label class="field-label" for="room-code">房间号</label><div class="join-row"><input id="room-code" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" placeholder="输入 6 位房间号" required /><button type="submit" class="button button-outline" data-command>加入房间</button></div></form>
+          <p id="invite-hint" class="invite-hint" hidden>朋友已为你留座，填写昵称即可加入。</p>
+          <div class="entry-note"><span aria-hidden="true">♧</span><p>无需注册，轻松开局。<br /><span>仅虚拟积分，无充值、提现或现金交易。</span></p></div>
+        </div>
+      </section>
+      <section id="room-view" class="room-view" aria-labelledby="room-title" hidden>
+        <div class="room-topbar"><div><p class="eyebrow">FRIENDS TABLE</p><h1 id="room-title">好友房 <span id="room-id"></span></h1></div><div class="room-tools"><button id="invite-button" class="button button-outline">邀请朋友</button><button id="leave-button" class="button button-quiet" data-command>离开</button></div></div>
+        <div class="game-layout">
+          <div class="game-main">
+            <div class="table-status"><span id="phase-label">等待入座</span><span id="round-label"></span></div>
+            <div class="game-table">
+              <div id="seats" class="seats" aria-label="牌桌座位"></div>
+              <div class="table-center"><span class="table-wordmark">炸金花 <b>666</b></span><p class="pot-label">本局底池</p><strong id="pot">0</strong><span class="pot-unit">虚拟积分</span><div id="turn-indicator" class="turn-indicator">等朋友入座，一起准备</div><div id="turn-clock" class="turn-clock" hidden><span id="countdown"></span><div class="timer-track"><div id="timer-progress"></div></div></div></div>
+            </div>
+            <div id="result-banner" class="result-banner" role="status" hidden></div>
+            <div class="hand-panel"><div class="hand-info"><span class="eyebrow">YOUR HAND</span><h2>我的手牌 <span id="hand-label"></span></h2><p id="hand-hint">准备好，等待这一局的好牌。</p></div><div id="my-cards" class="my-cards" aria-label="我的手牌"></div></div>
+            <section class="action-panel" aria-label="牌局操作"><div id="action-description" class="action-description"></div><div id="actions" class="actions"></div><p id="action-help" class="action-help"></p></section>
+          </div>
+          <aside class="game-sidebar"><section class="info-panel"><div class="section-heading"><h2>牌局动态</h2><span>实时</span></div><ol id="activity-log" class="activity-log" aria-label="最近牌局动态"></ol></section><section class="table-rules"><h2>本桌约定</h2><dl><div><dt>底注</dt><dd>10 积分</dd></div><div><dt>看牌后</dt><dd>跟注翻倍</dd></div><div><dt>比牌同大</dt><dd>发起方输</dd></div><div><dt>A23</dt><dd>不计顺子</dd></div></dl><p>超时自动弃牌。积分不足可弃牌；本桌不设全押和边池。</p></section></aside>
+        </div>
+      </section>
+    </main>
+    <footer class="site-footer"><span>♠ ZHA JIN HUA 666</span><p>牌有大小，快乐不分输赢。<span>仅供好友休闲娱乐</span></p></footer>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <dialog id="rules-dialog" class="modal rules-modal" aria-labelledby="rules-title"><div class="modal-top"><span class="eyebrow">TABLE RULES</span><button class="icon-button" data-close aria-label="关闭规则">×</button></div><h2 id="rules-title">三张牌，一起玩明白</h2><p>2—6 人好友局，全部使用虚拟积分。</p><h3>牌型从大到小</h3><div class="rank-order">豹子 <span>›</span> 顺金 <span>›</span> 金花 <span>›</span> 顺子 <span>›</span> 对子 <span>›</span> 散牌</div><ul class="rules-list"><li><b>A 始终最大。</b>顺子范围为 234 至 QKA；A23 是散牌，同花 A23 是普通金花。</li><li>相同牌型按点数比较，对子先比对子再比单张；花色不分大小，235 没有特殊规则。</li><li><b>主动比牌遇到完全相同大小，发起比牌的人输。</b>比牌只公布胜负，不公开对手手牌。</li><li>每人初始 1,000 积分，每局先付底注 10。未看牌按当前单注跟注，看牌后跟注翻倍；看牌不占用出手机会。</li><li>轮到自己时可跟注、加注、比牌或弃牌。加注金额表示新的单注；比牌费用为自己的跟注费用的两倍。</li><li>全部在线玩家准备、至少两人后，房主即可开局。进行中的牌局暂不接受新玩家。</li><li>操作倒计时结束自动弃牌；断线不会重置计时。刷新可恢复当前会话，关闭标签页后会话可能丢失。</li><li>仅剩一人时收下底池；到达最大轮数自动摊牌，同大平分，零余积分按座位顺序分配。仅自己能看到自己的手牌。</li><li>本桌不设全押和边池。积分不足可弃牌；局间可补充虚拟积分。服务器重启后房间及积分重置。</li></ul><button class="button button-gold button-wide" data-close>明白了，去开一桌</button></dialog>
+    <dialog id="action-dialog" class="modal" aria-labelledby="action-dialog-title"><div class="modal-top"><span class="eyebrow">FRIENDS TABLE</span><button class="icon-button" data-close aria-label="关闭">×</button></div><h2 id="action-dialog-title"></h2><div id="action-dialog-body"></div><div id="dialog-buttons" class="dialog-buttons"></div></dialog>
+    <noscript><p class="noscript">需要启用 JavaScript 才能连接牌局。</p></noscript>
+  </body>
+</html>
